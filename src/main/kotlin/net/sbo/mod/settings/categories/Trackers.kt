@@ -167,7 +167,7 @@ object Trackers : Category("Trackers") {
             this.name = literal("Archfiend Helmet Tracker")
             this.since = "0.8.1"
             this.description = literal(
-                "Shows how many drops your High Class Archfiend Helmet doubled and deleted, and the coins that made or cost you. Only while you wear it. \n" +
+                "Shows how many drops your High Class Archfiend Helmet doubled and deleted, and the coins that made or cost you. Counts every drop, not only Diana loot, priced from the bazaar or the AH. Only shown while you wear it. \n" +
                     "/sboguis to move the overlay.\n"
             )
         }
@@ -183,6 +183,18 @@ object Trackers : Category("Trackers") {
             this.since = "0.8.1"
             depends(notOff(::archfiendTracker))
             this.description = literal("The Archfiend Helmet Tracker lists every item worth at least this many coins, with how often it was doubled and deleted. 250000 is 250k and 0 lists all items. The totals below always count every drop.")
+        }
+    ) { old, new ->
+        if (old != new) ArchfiendTracker.updateLines()
+    }
+
+    var archfiendItemLimit by ObservableEntry(
+        int(10) {
+            this.name = literal("Items Shown")
+            this.since = "0.8.1"
+            this.range = 1..100
+            depends(notOff(::archfiendTracker))
+            this.description = literal("How many items the Archfiend Helmet Tracker shows at once. With more items than that, scroll over the tracker in the inventory or chat to see the others.")
         }
     ) { old, new ->
         if (old != new) ArchfiendTracker.updateLines()
@@ -205,6 +217,17 @@ object Trackers : Category("Trackers") {
             this.since = "0.8.1"
             depends(notOff(::archfiendTracker))
             this.description = literal("Shows in brackets how many coins the doubled and deleted drops of each item in the Archfiend Helmet Tracker are worth.")
+        }
+    ) { old, new ->
+        if (old != new) ArchfiendTracker.updateLines()
+    }
+
+    var archfiendCompactLoot by ObservableEntry(
+        boolean(false) {
+            this.name = literal("Compact Loot")
+            this.since = "0.8.1"
+            depends(notOff(::archfiendTracker))
+            this.description = literal("Shows only what is left of each item in the Archfiend Helmet Tracker: 8 doubled and 7 deleted are +1, with the profit or loss of both together. The amount sorts use that number too. Hover over an item in the inventory or chat to see everything.")
         }
     ) { old, new ->
         if (old != new) ArchfiendTracker.updateLines()
