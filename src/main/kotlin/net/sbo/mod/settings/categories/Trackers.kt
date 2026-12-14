@@ -36,14 +36,22 @@ object Trackers : Category("Trackers") {
         CUSTOM("Custom", "Your own order, set with the arrows on the lines in the inventory."),
     }
 
+    /** What the Archfiend Helmet tracker shows. It is no Diana tracker, so it counts by SkyBlock year and not by Diana event. */
+    enum class HelmetTrackerMode(override val label: String, override val description: String = "") : Option {
+        @OffOption OFF("Off"),
+        TOTAL("Total", "Everything the helmet did since you started tracking it."),
+        YEAR("Year", "Since the current mayor was elected. It starts over with every election."),
+        SESSION("Session", "Since you started the game, or since the last reset."),
+    }
+
     /** Order of the items in the Archfiend Helmet tracker. */
     enum class ArchfiendSort(override val label: String, override val description: String = "") : Option {
         PRICE_DESC("Price ↓", "Most valuable item first."),
         PRICE_ASC("Price ↑", "Cheapest item first."),
-        AMOUNT_DESC("Amount ↓", "Most often doubled and deleted first."),
-        AMOUNT_ASC("Amount ↑", "Least often doubled and deleted first."),
-        DOUBLED("Doubled ↓", "Most often doubled first."),
-        DELETED("Deleted ↓", "Most often deleted first."),
+        AMOUNT_DESC("Amount ↓", "Most doubled and deleted items first."),
+        AMOUNT_ASC("Amount ↑", "Fewest doubled and deleted items first."),
+        DOUBLED("Doubled ↓", "Most doubled items first."),
+        DELETED("Deleted ↓", "Most deleted items first."),
     }
 
     // Order of the mob and stats tracker lines
@@ -163,16 +171,16 @@ object Trackers : Category("Trackers") {
     }
 
     var archfiendTracker by ObservableEntry(
-        option(TrackerMode.EVENT) {
+        option(HelmetTrackerMode.YEAR) {
             this.name = literal("Archfiend Helmet Tracker")
             this.since = "0.8.1"
             this.description = literal(
-                "Shows how many drops your High Class Archfiend Helmet doubled and deleted, and the coins that made or cost you. Counts every drop, not only Diana loot, priced from the bazaar or the AH. Only shown while you wear it. \n" +
+                "Shows how many items your High Class Archfiend Helmet doubled and deleted, and the coins that made or cost you at current prices. A tracker of its own: it counts every drop, not only Diana loot, and has its own resets (/sboresetarchfiendsession, /sboresetarchfiendyear). Only shown while you wear it. \n" +
                     "/sboguis to move the overlay.\n"
             )
         }
     ) { old, new ->
-        if (old != new && new != TrackerMode.OFF) {
+        if (old != new && new != HelmetTrackerMode.OFF) {
             ArchfiendTracker.updateLines()
         }
     }
@@ -182,7 +190,7 @@ object Trackers : Category("Trackers") {
             this.name = literal("Minimum Item Price")
             this.since = "0.8.1"
             depends(notOff(::archfiendTracker))
-            this.description = literal("The Archfiend Helmet Tracker lists every item worth at least this many coins, with how often it was doubled and deleted. 250000 is 250k and 0 lists all items. The totals below always count every drop.")
+            this.description = literal("The Archfiend Helmet Tracker lists every item worth at least this many coins, with how many were doubled and deleted. 250000 is 250k and 0 lists all items. The totals below always count every item.")
         }
     ) { old, new ->
         if (old != new) ArchfiendTracker.updateLines()
@@ -216,7 +224,7 @@ object Trackers : Category("Trackers") {
             this.name = literal("Item Coins")
             this.since = "0.8.1"
             depends(notOff(::archfiendTracker))
-            this.description = literal("Shows in brackets how many coins the doubled and deleted drops of each item in the Archfiend Helmet Tracker are worth.")
+            this.description = literal("Shows in brackets how many coins the doubled and deleted items in the Archfiend Helmet Tracker are worth.")
         }
     ) { old, new ->
         if (old != new) ArchfiendTracker.updateLines()
@@ -231,6 +239,13 @@ object Trackers : Category("Trackers") {
         }
     ) { old, new ->
         if (old != new) ArchfiendTracker.updateLines()
+    }
+
+    var archfiendResetSessionOnRestart by boolean(false) {
+        this.name = literal("Reset Helmet Session on Game Restart")
+        this.since = "0.8.1"
+        depends(notOff(::archfiendTracker))
+        this.description = literal("Resets the session of the Archfiend Helmet Tracker when you restart Minecraft. The Diana trackers have their own setting for that.")
     }
 
     var statsTracker by boolean(false) {

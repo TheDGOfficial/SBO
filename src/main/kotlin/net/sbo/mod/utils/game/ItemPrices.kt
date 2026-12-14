@@ -104,15 +104,25 @@ object ItemPrices {
             }
     }
 
-    /** The average lowest BIN of the last 5 hours of every AH item, with the SBO key. */
+    /**
+     * The average lowest BIN of the last 5 hours of every AH item, with the SBO key. An answer without an update time
+     * comes before the server loaded the prices. It counts as failed, so the next try comes after the retry time and
+     * not after 30 minutes. The server allows one load per 30 minutes (HTTP 429) and answers HTTP 503 while it has no
+     * prices yet. Neither is an error.
+     */
     private fun loadAllAhPrices(onLoaded: (Map<String, Long>) -> Unit) {
         SboApi.ahItemsAll()
             .toJson<AhItemsAllResponse>(true) { json ->
-                onLoaded(json.items.mapValues { it.value.price.roundToLong() })
+                if (json.updatedAt <= 0L) SBO.logger.info("The SBO server has no AH prices yet, trying again later")
+                else onLoaded(json.items.mapValues { it.value.price.roundToLong() })
             }.error { error ->
-                SBO.logger.error("Unexpected error while fetching the prices of all AH items", error)
+                if (isTryLater(error)) SBO.logger.info("The prices of all AH items can not be loaded right now, trying again later: ${error.message}")
+                else SBO.logger.error("Unexpected error while fetching the prices of all AH items", error)
             }
     }
+
+    private fun isTryLater(error: Exception): Boolean =
+        error.message.orEmpty().let { message -> listOf(429, 503).any { "(HTTP $it)" in message || "code: $it" in message } }
 
     /** So a drop can be priced by the name in its chat message. */
     private fun loadItemList(onLoaded: (ItemList) -> Unit) {
@@ -139,9 +149,6 @@ object ItemPrices {
 
     /** The id of an item by its name as SkyBlock shows it, like "Enchanted Gold Ingot". Null while unknown or not loaded. */
     fun idByName(name: String): String? = itemList.value?.idsByName?.get(normalizeName(name))
-
-    /** Whether [idByName] can answer. */
-    val itemListLoaded: Boolean get() = itemList.value != null
 
     /** The rarity of an item, like LEGENDARY. Null while unknown or not loaded. */
     fun tier(id: String): String? = itemList.value?.tiersById?.get(id)
@@ -181,16 +188,6 @@ object ItemPrices {
     private fun ahPrice(sbId: String): Long? {
         fun of(prices: Map<String, Long>) = prices[if (sbId.endsWith("_DYE")) shardOrDyeId(sbId, prices.keys) else bazaarId(sbId)]
         return of(priceDataAh) ?: allAhPrices.value?.let(::of)
-    }
-
-    /**
-     * Whether everything [getItemPrice] needs for this item is loaded, so a price of 0 means that it is worth nothing.
-     * Something on the bazaar can't be on the AH.
-     */
-    fun isPriceLoaded(sbId: String): Boolean {
-        if (Trackers.npcOnlyPrices) return true
-        if (priceDataBazaar == null) return false
-        return allAhPrices.value != null || onBazaar(bazaarId(sbId)) || sbId == "LOOTING_7" || ahPrice(sbId) != null
     }
 
     fun getItemPrice(sbId: String, amount: Int = 1): Long {
