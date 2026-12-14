@@ -22,7 +22,7 @@ object ChatSettings : Category("Chat") {
         LOOTSHARE("Lootshare", "Only hides the lootshare party messages of SBO users in chat. The lootshare party overlay still sees them and keeps working."),
         CHARM("Charm", "The CHARM shard messages of Diana mobs."),
         COCOON("Cocoon", "The CAUGHT cocoon messages."),
-        LYNX("Lynx TP", "The Lynx TP messages. (Your Empyrean Siamese Lynx strayed too far from it's burrow and has returned...)"),
+        MOB_TP("Mobs TP", "The mobs returning to their burrow message. (e.g: Your Empyrean Siamese Lynx strayed too far from it's burrow and has returned...)"),
     }
 
     /** The single messages of [HiddenMessage.SPADE]. */
@@ -163,7 +163,7 @@ object ChatSettings : Category("Chat") {
     var dianaPartyCommands by boolean(true) {
         depends(::partyCommands)
         this.name = literal("Diana Stats Commands")
-        this.description = literal("Enable Diana party commands. (!chim, !inq, !relic, !stick, !since, !burrow, !mob) (note: you need to have Diana tracker enabled)")
+        this.description = literal("Enable Diana party commands. (!chim, !inq, !relic, !stick, !since, !burrow, !mob, !stats {player}) (note: you need to have Diana tracker enabled)")
     }
 
     var blockUser by boolean(true) {
