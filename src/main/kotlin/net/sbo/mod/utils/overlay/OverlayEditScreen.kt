@@ -10,10 +10,17 @@ import org.lwjgl.glfw.GLFW
 
 class OverlayEditScreen : Screen(Component.literal("SBO_Overlay_Editor")) {
     private var selectedOverlay: HudElement? = null
-    private var isDragging = false
-    private var lastMouseX = 0.0
-    private var lastMouseY = 0.0
+    internal var isDragging = false
+        private set
+    internal val edited = mutableSetOf<HudElement>()
+
     private val controlWidths by lazy { controls.map { font.width(it) } }
+
+    private inline fun HudElement.edit(change: HudElement.() -> Unit) {
+        if (edited.add(this)) beginEdit()
+        change()
+        clampPosition()
+    }
 
     override fun extractRenderState(context: GuiGraphicsExtractor, mouseX: Int, mouseY: Int, delta: Float) {
         super.extractRenderState(context, mouseX, mouseY, delta)
@@ -31,13 +38,11 @@ class OverlayEditScreen : Screen(Component.literal("SBO_Overlay_Editor")) {
         val mouseY = click.y
         val button = click.buttonInfo().button
         if (button == 0) {
-            selectedOverlay = OverlayManager.overlays.firstOrNull { it.isOverOverlay(mouseX, mouseY) }
+            selectedOverlay = OverlayManager.overlays.lastOrNull { it.isOverOverlay(mouseX, mouseY) }
             val selected = selectedOverlay
 
             if (selected != null) {
                 isDragging = true
-                lastMouseX = mouseX
-                lastMouseY = mouseY
 
                 OverlayManager.overlays.forEach {
                     it.selected = it == selected
@@ -53,9 +58,10 @@ class OverlayEditScreen : Screen(Component.literal("SBO_Overlay_Editor")) {
     override fun mouseDragged(click: MouseButtonEvent, deltaX: Double, deltaY: Double): Boolean {
         val overlay = selectedOverlay
         if (isDragging && overlay != null) {
-            overlay.x += deltaX.toFloat()
-            overlay.y += deltaY.toFloat()
-            overlay.clampPosition()
+            overlay.edit {
+                x += deltaX.toFloat()
+                y += deltaY.toFloat()
+            }
             return true
         }
         return super.mouseDragged(click, deltaX, deltaY)
@@ -73,8 +79,7 @@ class OverlayEditScreen : Screen(Component.literal("SBO_Overlay_Editor")) {
     override fun mouseScrolled(mouseX: Double, mouseY: Double, horizontalAmount: Double, verticalAmount: Double): Boolean {
         selectedOverlay?.let {
             val step = scaleStep(minecraft.hasControlDown(), minecraft.hasShiftDown())
-            it.scale = (it.scale + verticalAmount * step).coerceIn(0.5, 5.0).toFloat()
-            it.clampPosition()
+            it.edit { scale = (scale + verticalAmount * step).coerceIn(0.5, 5.0).toFloat() }
             return@mouseScrolled true
         }
         return super.mouseScrolled(mouseX, mouseY, horizontalAmount, verticalAmount)
@@ -86,16 +91,14 @@ class OverlayEditScreen : Screen(Component.literal("SBO_Overlay_Editor")) {
             val step = scaleStep(keyInput.hasControlDown(), keyInput.hasShiftDown())
 
             when (keyCode) {
-                GLFW.GLFW_KEY_UP -> it.y -= 1f
-                GLFW.GLFW_KEY_DOWN -> it.y += 1f
-                GLFW.GLFW_KEY_LEFT -> it.x -= 1f
-                GLFW.GLFW_KEY_RIGHT -> it.x += 1f
-                GLFW.GLFW_KEY_EQUAL, GLFW.GLFW_KEY_KP_ADD -> it.scale = (it.scale + step).coerceIn(0.5f, 5.0f)
-                GLFW.GLFW_KEY_MINUS, GLFW.GLFW_KEY_KP_SUBTRACT -> it.scale = (it.scale - step).coerceIn(0.5f, 5.0f)
-                else -> return@keyPressed super.keyPressed(keyInput)
+                GLFW.GLFW_KEY_UP -> it.edit { y -= 1f }
+                GLFW.GLFW_KEY_DOWN -> it.edit { y += 1f }
+                GLFW.GLFW_KEY_LEFT -> it.edit { x -= 1f }
+                GLFW.GLFW_KEY_RIGHT -> it.edit { x += 1f }
+                GLFW.GLFW_KEY_EQUAL, GLFW.GLFW_KEY_KP_ADD -> it.edit { scale = (scale + step).coerceIn(0.5f, 5.0f) }
+                GLFW.GLFW_KEY_MINUS, GLFW.GLFW_KEY_KP_SUBTRACT -> it.edit { scale = (scale - step).coerceIn(0.5f, 5.0f) }
+                else -> return super.keyPressed(keyInput)
             }
-            // Keeps it on the screen and saves the position and scale
-            it.clampPosition()
             return@keyPressed true
         }
         return super.keyPressed(keyInput)

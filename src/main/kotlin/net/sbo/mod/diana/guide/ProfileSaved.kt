@@ -5,10 +5,11 @@ import net.sbo.mod.SBO
 import net.sbo.mod.partyfinder.OwnStats
 import net.sbo.mod.partyfinder.api.PartyFinderApi
 import net.sbo.mod.utils.data.LocalStore
+import net.sbo.mod.utils.data.SkyBlockProfile
 
 /**
  * A value that is saved per account and SkyBlock profile in a file in .sbo, like a menu read of the guide. So it is
- * still there after a restart. The profile is the one Hypixel names in chat on every join. Before that the last
+ * still there after a restart. Until SkyBlockProfile confirms the current profile, the last
  * loaded value is kept and nothing is written to the file.
  *
  * @param fileName the file in .sbo
@@ -46,5 +47,5 @@ internal class ProfileSaved<T>(fileName: String, private val serializer: KSerial
     }
 
     /** The account and profile the value belongs to. Null before Hypixel named the profile. */
-    private fun key(): String? = OwnStats.profileId()?.let { "${OwnStats.uuid()}:${it.replace("-", "").lowercase()}" }
+    private fun key(): String? = SkyBlockProfile.id?.let { "${OwnStats.uuid()}:$it" }
 }

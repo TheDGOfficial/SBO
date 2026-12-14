@@ -9,6 +9,7 @@ import com.google.gson.JsonSyntaxException
 import com.google.gson.reflect.TypeToken
 import net.fabricmc.loader.api.FabricLoader
 import net.sbo.mod.SBO
+import net.sbo.mod.diana.burrows.DianaChainPersistence
 import net.sbo.mod.diana.tracker.Counters
 import net.sbo.mod.overlays.ArchfiendTracker
 import net.sbo.mod.overlays.CrownOfAvarice
@@ -35,6 +36,7 @@ import java.lang.reflect.Field
 import java.nio.file.*
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
+import java.util.Locale
 import java.util.concurrent.*
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.zip.*
@@ -162,6 +164,29 @@ object DataManager {
 
     // === GENERIC OPERATIONS ===
 
+    // Local, short-lived data, outside the registry used by backups and cloud sync.
+    internal fun <T : Any> readDianaChains(account: String, fileName: String, type: Class<T>): T? =
+        DATA_SAVER_EXECUTOR.submit<T?> {
+            val file = FabricLoader.getInstance().configDir.resolve(account).resolve(fileName).toFile()
+            if (!file.isFile) return@submit null
+            try {
+                file.bufferedReader().use { gson.fromJson(it, type) }
+            } catch (e: Exception) {
+                SBO.logger.warn("Could not read the saved Diana chains", e)
+                null
+            }
+        }.get()
+
+    internal fun writeDianaChains(account: String, fileName: String, snapshot: Any): Future<Boolean> =
+        DATA_SAVER_EXECUTOR.submit<Boolean> {
+            try {
+                write(account, snapshot, fileName, allowDirectWrite = false)
+            } catch (e: Exception) {
+                SBO.logger.warn("Could not save the active Diana chains", e)
+                false
+            }
+        }
+
     fun <T : Any> load(modName: String, fileName: String, clazz: Class<T>, defaultSupplier: () -> T): T {
         val modConfigDir = File(FabricLoader.getInstance().configDir.toFile(), modName)
         modConfigDir.mkdirs()
@@ -189,16 +214,16 @@ object DataManager {
         }
     }
 
-    private fun <T> write(modName: String, data: T, fileName: String) {
+    private fun <T> write(modName: String, data: T, fileName: String, allowDirectWrite: Boolean = true): Boolean {
         val modConfigDir = File(FabricLoader.getInstance().configDir.toFile(), modName)
         val dataFile = File(modConfigDir, fileName)
         dataFile.parentFile.mkdirs()
         val tree = fileTree(data as Any, fileName)
         val content = tree.toString()
-        if (lastWritten[dataFile.path] == content && dataFile.exists()) return
-        if (writeJsonAtomically(dataFile, tree)) {
-            lastWritten[dataFile.path] = content
-        }
+        if (lastWritten[dataFile.path] == content && dataFile.exists()) return true
+        if (!writeJsonAtomically(dataFile, tree, allowDirectWrite)) return false
+        lastWritten[dataFile.path] = content
+        return true
     }
 
     /** What a data object looks like in its file: the Diana files also hold the other SkyBlock profiles, see ProfileData. */
@@ -431,15 +456,16 @@ object DataManager {
      * and loads that one's data. Client thread only, it waits for the save thread like [switchAlphaData]. See AccountSwitch.
      */
     fun switchAccount(switchFolder: () -> Unit) {
+        DianaChainPersistence.switchAccount()
         dirtyConfigs.clear()
         joinedProfile = null
         SboTimerManager.beforeTrackerSwap()
         DATA_SAVER_EXECUTOR.submit {
             saveAllData()
             if (!alphaActive) createBackup(dataDir)
-            // A world on the Alpha Network is left by now, the new account starts with its main data
-            alphaActive = false
             switchFolder()
+            // Keep the old account's save destination (including Alpha) until migration succeeds.
+            alphaActive = false
             lastWritten.clear()
             loadAllData(dataDir)
             saveAllData()
@@ -530,7 +556,7 @@ object DataManager {
     private fun moveThemesToBackup() {
         val themes = SboFolder.shared.resolve("themes")
         if (!Files.isDirectory(themes)) return
-        val target = backupDir().toPath().resolve("themes-" + LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss")))
+        val target = backupDir().toPath().resolve("themes-" + LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss", Locale.ROOT)))
         Files.createDirectories(target.parent)
         Files.move(themes, target)
     }
@@ -545,15 +571,15 @@ object DataManager {
     }.onEach { it.isAccessible = true }
 
     /**
-     * Loads the Diana data of another SkyBlock profile, see ProfileData. Hypixel names the profile in chat after every
-     * SkyBlock join. A profile without Diana data of its own takes over the data from before the profiles, also when it
+     * Loads Diana data once [SkyBlockProfile] confirms the profile ID. See [ProfileData].
+     * A profile without Diana data of its own takes over the data from before the profiles, also when it
      * was loaded empty before, unless the player said it is not theirs. Bingo and Stranded profiles never take it
      * ([takesOldData] false), it waits for the next normal or Ironman profile. Null while SBO does not know yet, it calls
      * again once it does. Client thread only, like [switchAlphaData]: the save thread first writes the old profile and
      * then hands out the new one.
      */
     fun switchProfile(id: String, takesOldData: Boolean? = true) {
-        // Hypixel names the profile on every SkyBlock server, a different one means the player just came to it
+        // Repeated confirmations of the same profile should not repeat the migration prompt.
         val arrived = id != joinedProfile
         joinedProfile = id
         val old = ProfileData.current
@@ -932,7 +958,7 @@ object DataManager {
             backupDir.mkdirs()
             cleanupBrokenBackups(modName, backupDir)
 
-            val timestamp = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss"))
+            val timestamp = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss", Locale.ROOT))
             val tempBackupDir = File(backupDir, "SBOBackup_$timestamp")
             tempBackupDir.mkdirs()
 
@@ -1020,7 +1046,7 @@ object DataManager {
      * Includes retry logic to handle transient Windows lock errors (AV, indexing, etc.)
      */
     /** @return false when the file could not be written at all */
-    private fun writeJsonAtomically(file: File, data: Any): Boolean {
+    private fun writeJsonAtomically(file: File, data: Any, allowDirectWrite: Boolean = true): Boolean {
         // write() records its content after this returns, any other write leaves the file unknown
         lastWritten.remove(file.path)
         val parentDirectory = file.parentFile
@@ -1070,6 +1096,11 @@ object DataManager {
         }
 
         // Give up after retries: try direct write as last resort (not atomic, but better than nothing)
+        if (!allowDirectWrite) {
+            SBO.logger.warn("[sbo] Could not replace ${file.name}, leaving the previous snapshot in place")
+            Files.deleteIfExists(tempFile)
+            return false
+        }
         SBO.logger.warn("[sbo] Atomic move failed, attempting direct write for ${file.name}")
         try {
             BufferedWriter(FileWriter(file)).use { writer ->

@@ -53,6 +53,8 @@ abstract class HudElement(
     private val defaultX = x
     private val defaultY = y
 
+    internal val atDefaultPosition: Boolean get() = x == defaultX && y == defaultY
+
     protected var condition: BooleanSupplier? = null
     protected var extraCondition: BooleanSupplier? = null
     internal var requiredConditions = 0
@@ -78,8 +80,9 @@ abstract class HudElement(
     private var positionLabelSource: PositionLabelSource? = null
     private val positionLabel = CachedOverlayText("")
 
-    // Where the eye was drawn this frame (GUI px), null while it isn't
-    private var eyeBounds: FloatArray? = null
+    // Where the eye was drawn this frame (GUI px), valid only while the eye is drawn
+    private val eyeBounds = FloatArray(4)
+    private var eyeDrawn = false
 
     /** Width and height on screen, at its scale (collapsed: the bar). */
     val drawnWidth: Float get() = if (isCollapsed() && !isEmpty()) collapsedWidth() else contentWidth() * scale
@@ -127,7 +130,11 @@ abstract class HudElement(
         drawContext.fill(left.toInt(), top.toInt(), (left + width).toInt(), (top + height).toInt(), Color(14, 14, 16, 200).rgb)
         val color = if (closed) Color(107, 109, 116).rgb else Color(232, 233, 236).rgb
         drawIcon(drawContext, if (closed) EYE_CLOSED else EYE_OPEN, left + 1f, top + (height - EYE_SIZE) / 2f, EYE_SIZE, color)
-        eyeBounds = floatArrayOf(left, top, left + width, top + height)
+        eyeBounds[0] = left
+        eyeBounds[1] = top
+        eyeBounds[2] = left + width
+        eyeBounds[3] = top + height
+        eyeDrawn = true
     }
 
     // The SVG at [src] [size] GUI px big, rasterized by WeaveUI at the screen's real pixel size; [color] is its currentColor
@@ -145,12 +152,13 @@ abstract class HudElement(
 
     /** Whether the eye (or the collapsed bar) drawn this frame is under the mouse. */
     fun isOverEye(mouseX: Double, mouseY: Double): Boolean {
-        val bounds = eyeBounds ?: return false
+        if (!eyeDrawn) return false
+        val bounds = eyeBounds
         return mouseX >= bounds[0] && mouseX < bounds[2] && mouseY >= bounds[1] && mouseY < bounds[3]
     }
 
     internal fun hideEye() {
-        eyeBounds = null
+        eyeDrawn = false
     }
 
     fun toggleCollapsed() {
@@ -244,7 +252,7 @@ abstract class HudElement(
     fun isOverOverlay(mouseX: Double, mouseY: Double): Boolean = isOverOverlay(mouseX, mouseY, contentWidth(), contentHeight())
 
     protected fun isOverOverlay(mouseX: Double, mouseY: Double, width: Int, height: Int): Boolean {
-        if (!checkCondition()) return false
+        if (width <= 0 || height <= 0 || !checkCondition()) return false
         val totalWidth = width * scale
         val totalHeight = height * scale
 
@@ -259,6 +267,14 @@ abstract class HudElement(
         val maxY = (mc.window.guiScaledHeight - height).coerceAtLeast(0f)
         renderX = (x.coerceIn(0f, maxX) + pushX).coerceIn(0f, maxX)
         renderY = (y.coerceIn(0f, maxY) + pushY).coerceIn(0f, maxY)
+    }
+
+    // Start an actual edit at the preview position. Selecting alone must never save a temporary offset.
+    internal fun beginEdit() {
+        x = renderX
+        y = renderY
+        pushX = 0f
+        pushY = 0f
     }
 
     /** Moves the saved position onto the screen, so it can't be moved off it while editing. */

@@ -28,13 +28,13 @@ import net.sbo.mod.settings.categories.Spade
 /**
  * Look For Max Chains: places to stand and use the spade to find a new chain.
  *
- * After starting the game and /sboclearburrows it shows the best place across the Hub, one after another, until
+ * At startup, after /sboclearburrows or when all targets disappear, it suggests places across the Hub until
  * [STARTUP_CHAINS] burrows are known, or until [STARTUP_REPEATS] spade uses in a row point at burrows already known (no new
  * chain is left near enough). Those come before any burrow.
  *
  * Before any dig and after a chain is finished the spade points at the nearest burrow, so from a place it only finds a
  * new chain closer than every known burrow and guess (its reach). After any other dig it points at the next burrow of
- * that chain however far it is, so nothing is shown until the chain is finished or you swap lobbies.
+ * that chain however far it is, so nothing is shown until that chain finishes, expires or you swap lobbies.
  *
  * Every block a burrow can be on in the Hub is shipped in [SPOTS_RESOURCE]. A block counts as searched when:
  * - its burrow particles would have shown while you held the spade: within [BurrowParticleClock.SHOWN_RANGE] of
@@ -122,9 +122,12 @@ object SpadeGuessOptimizer {
     /** Whether the last spade use had no guess yet and is taken to point at the nearest known burrow, see [predictThrow]. */
     private var predicted = false
     /** Whether the spade points at the nearest burrow, which is before any dig and after a finished chain or a lobby swap. */
-    private var pointsAtNearest = true
-    /** Whether Look For Max Chains is still looking: [STARTUP_CHAINS] burrows were not known yet since starting the game or /sboclearburrows. */
-    private var startup = true
+    internal var pointsAtNearest = true
+        private set
+    /** Whether the current Find Max Chains search is still running. */
+    internal val startup get() = stoppedAt == null
+    private var stoppedAt: Long? = null
+    private var restartAfterExpiry = false
     /** Spade uses in a row at startup that pointed at a burrow already known. */
     private var startupRepeats = 0
     /** The known burrows on the last update. */
@@ -138,7 +141,7 @@ object SpadeGuessOptimizer {
     private var shown: Int? = null
     /** The shown spot when the spade was used, shown again when the use turns out to have failed. */
     private var shownBeforeUse: Int? = null
-    /** The place the Use Spade title was last shown for, it is shown once per place. */
+    /** The spot that prompted us during this visit. */
     private var titled: Int? = null
     /** When the spade was last used, 0 once it got a spade guess or none in time. */
     private var spadeUseTime = 0L
@@ -167,26 +170,30 @@ object SpadeGuessOptimizer {
     }
 
     /**
-     * Clears all searched spots, called when a chain is finished and on /sboclearburrows.
+     * Clears searched spots when a chain finishes or a new search starts.
      * @param chainFinished Whether a chain was finished, otherwise Look For Max Chains starts again. The spade still
      *  points at the next burrow of the chain you were digging then.
      */
     fun reset(chainFinished: Boolean = false) {
+        show(null)
         searched.fill(false)
         searchVersion++
         lastHoldSearch = null
         picked.clear()
         lastPickKey = null
         clearThrow()
-        titled = null
+        shownBeforeUse = null
         spadeUsed = false
+        spadeUseCount = 0
         spadeUseTime = 0L
         hiddenForUse = false
         if (chainFinished) {
             pointsAtNearest = true
         } else {
-            startup = true
+            stoppedAt = null
+            restartAfterExpiry = false
             startupRepeats = 0
+            lastKnownBurrows = emptyList()
         }
     }
 
@@ -198,8 +205,36 @@ object SpadeGuessOptimizer {
     fun onWorldChange(event: WorldChangeEvent) {
         undoThrow()
         clearThrow()
+        show(null)
+        shownBeforeUse = null
+        hiddenForUse = false
+        spadeUsed = false
         spadeUseTime = 0L
         pointsAtNearest = true
+    }
+
+    internal fun onFollowedChainExpired() {
+        pointsAtNearest = true
+        lastPickKey = null
+    }
+
+    /** Called after expiry cleanup, before particles can repopulate the list on the next tick. */
+    internal fun onTargetsExpired() {
+        val stopped = stoppedAt ?: return
+        // A nearby Start discovered after the search stopped belongs to the next search.
+        if (BURROW_TYPES.all { type ->
+                WaypointManager.getWaypointsOfType(type).all {
+                    it.hidden || (type == "burrow" && it.text == "Start" && it.creationNs - stopped > 0)
+                }
+            }
+        ) restartAfterExpiry = true
+    }
+
+    internal fun restartIfNeeded() {
+        if (spadeUseTime != 0L || throwGuess != null) return
+        if (restartAfterExpiry || BURROW_TYPES.all { type -> WaypointManager.getWaypointsOfType(type).none { !it.hidden } }) {
+            reset()
+        }
     }
 
     /** Called when a burrow of a chain is dug that is not its last one. */
@@ -223,6 +258,7 @@ object SpadeGuessOptimizer {
             hiddenForUse = true
         }
         predictThrow()
+        updateAfterSpade()
     }
 
     /**
@@ -251,6 +287,13 @@ object SpadeGuessOptimizer {
         throwGuess = guess
         throwGuessTime = System.nanoTime()
         searchThrow()
+        updateAfterSpade()
+    }
+
+    private fun updateAfterSpade() {
+        if (!isActive() || !World.isInHub() || !DianaState.hasSpade || spotX.isEmpty()) return
+        val player = mc.player ?: return
+        update(SboVec(player.x, player.y, player.z))
     }
 
     /** Called when a spade use failed or pointed at an expired chain: it counts for nothing and the place stays. */
@@ -264,11 +307,23 @@ object SpadeGuessOptimizer {
     /** Whether places to use the spade are shown: while Look For Max Chains is looking. Never without Spade Guess, spade uses are not seen then. */
     private fun isActive() = Spade.spadeGuess && Spade.lookForMaxChains && startup
 
+    private fun clearSpotTitle() {
+        if (titled == null) return
+        titled = null
+        BurrowDetector.cancelSpade("spot")
+    }
+
     /**
      * Settles spade uses, searches around where the held spade's particles showed and updates the shown place. Shows the
-     * Use Spade title once per place when you get within [USE_SPADE_DISTANCE] of it.
+     * Use Spade title while within [USE_SPADE_DISTANCE] of it.
      */
     private fun tick() {
+        // Start a fresh search once after expiry. Keep it running as the first guesses arrive.
+        if ((!startup || lastKnownBurrows.isNotEmpty()) && Spade.spadeGuess && Spade.lookForMaxChains &&
+            World.isInHub() && DianaState.hasSpade
+        ) {
+            restartIfNeeded()
+        }
         if (!isActive()) {
             picked.clear()
             lastPickKey = null
@@ -289,8 +344,7 @@ object SpadeGuessOptimizer {
         val player = mc.player ?: return
 
         if (throwFrom != null && !predicted && System.nanoTime() - throwGuessTime > THROW_SETTLE_NANOS) settleThrow()
-        val noGuessNanos = NO_GUESS_NANOS
-        if (spadeUseTime != 0L && System.nanoTime() - spadeUseTime > noGuessNanos) {
+        if (spadeUseTime != 0L && System.nanoTime() - spadeUseTime > NO_GUESS_NANOS) {
             undoThrow()
             clearThrow()
             spadeUseTime = 0L
@@ -315,10 +369,11 @@ object SpadeGuessOptimizer {
         update(SboVec(player.x, player.y, player.z))
 
         val spot = shown ?: return
-        if (spot == titled) return
         val dx = spotX[spot] + 0.5 - player.x
         val dz = spotZ[spot] + 0.5 - player.z
-        if (dx * dx + dz * dz <= USE_SPADE_DISTANCE * USE_SPADE_DISTANCE) {
+        if (dx * dx + dz * dz > USE_SPADE_DISTANCE * USE_SPADE_DISTANCE) {
+            clearSpotTitle()
+        } else if (spot != titled && BurrowDetector.pendingUseSpadeTitle == null) {
             titled = spot
             BurrowDetector.requestSpade("spot")
         }
@@ -351,10 +406,18 @@ object SpadeGuessOptimizer {
             // Too close to the known burrow to search anything, like a place it was just found next to
             val from = throwFrom
             val tooClose = from != null && from.distanceTo(guess) - THROW_DISTANCE_MARGIN < HOLD_SEARCH_RADIUS
-            if (!wasKnown(guess)) startupRepeats = 0 else if (!tooClose) startupRepeats++
-            if (startupRepeats >= STARTUP_REPEATS) startup = false
+            recordThrow(wasKnown(guess), tooClose)
         }
         clearThrow()
+    }
+
+    internal fun recordThrow(known: Boolean, tooClose: Boolean) {
+        if (!known) startupRepeats = 0 else if (!tooClose) startupRepeats++
+        if (startupRepeats >= STARTUP_REPEATS) stoppedAt = System.nanoTime()
+    }
+
+    internal fun checkTargetCount(count: Int) {
+        if (startup && count >= STARTUP_CHAINS) stoppedAt = System.nanoTime()
     }
 
     /** The spade guess moved before it settled: what it searched is unsearched again. */
@@ -372,6 +435,8 @@ object SpadeGuessOptimizer {
     private fun clearThrow() {
         throwFrom = null
         throwGuess = null
+        throwGuessTime = 0L
+        knownBeforeThrow = emptyList()
         throwSearched.clear()
         unsettledThrow = false
         predicted = false
@@ -444,11 +509,14 @@ object SpadeGuessOptimizer {
      */
     private fun update(playerPos: SboVec) {
         val usingSpade = spadeUseTime != 0L && !predicted
-        if (!usingSpade) hiddenForUse = false
+        if (!usingSpade && hiddenForUse) {
+            hiddenForUse = false
+            WaypointManager.markWaypointsChanged()
+        }
         val burrows = knownBurrows()
         val burrowsChanged = burrows != lastKnownBurrows
         lastKnownBurrows = burrows
-        if (startup && (!Spade.lookForMaxChains || burrows.size >= STARTUP_CHAINS)) startup = false
+        checkTargetCount(burrows.size)
         if (!isActive()) return
         if (!pointsAtNearest) {
             spadeUsed = false
@@ -631,6 +699,7 @@ object SpadeGuessOptimizer {
      * @param spot The spot to show, or null to only remove it.
      */
     private fun show(spot: Int?) {
+        if (shown != spot) clearSpotTitle()
         shown = spot
         waypoints.forEach { WaypointManager.removeWaypoint(it) }
         waypoints.clear()

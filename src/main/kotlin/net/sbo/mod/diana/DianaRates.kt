@@ -69,7 +69,7 @@ object DianaRates {
         return PERCENT_FORMAT.format(result)
     }
 
-    private val PERCENT_FORMAT = DecimalFormat("0.00", DecimalFormatSymbols.getInstance(Locale.US)).apply {
+    private val PERCENT_FORMAT = DecimalFormat("0.00", DecimalFormatSymbols.getInstance(Locale.ROOT)).apply {
         roundingMode = RoundingMode.HALF_UP
     }
 

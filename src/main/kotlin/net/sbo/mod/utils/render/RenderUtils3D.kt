@@ -1,23 +1,32 @@
 package net.sbo.mod.utils.render
 
 import com.mojang.blaze3d.vertex.PoseStack
+import com.mojang.blaze3d.vertex.VertexConsumer
 import com.mojang.math.Axis
 //#if MC < 26.3
 import net.fabricmc.fabric.api.client.rendering.v1.SubmitRenderPhases
+import net.fabricmc.fabric.api.client.rendering.v1.level.LevelExtractionEvents
 //#endif
 import net.fabricmc.fabric.api.client.rendering.v1.level.LevelRenderContext
 import net.minecraft.client.Camera
 import net.minecraft.client.gui.Font
+import net.minecraft.client.renderer.SubmitNodeCollector.CustomGeometryRenderer
 import net.minecraft.client.renderer.blockentity.BeaconRenderer
+import net.minecraft.client.renderer.rendertype.RenderType
+import net.minecraft.client.renderer.rendertype.RenderTypes
 //#if MC < 26.3
 import net.minecraft.client.renderer.feature.TextFeatureRenderer
 //#endif
+import net.minecraft.core.BlockPos
 import net.minecraft.network.chat.Component
 import net.minecraft.util.ARGB
 import net.minecraft.util.FormattedCharSequence
+import net.minecraft.util.LightCoordsUtil
+import net.minecraft.world.phys.AABB
 import net.minecraft.world.phys.Vec3
 import net.minecraft.world.phys.shapes.Shapes
 import net.sbo.mod.SBO.mc
+import net.sbo.mod.diana.burrows.OpenBurrowFaces
 import net.sbo.mod.utils.math.SboVec
 //#if MC < 26.3
 import org.joml.Matrix4f
@@ -30,8 +39,18 @@ object RenderUtils3D {
     private const val OPEN_FACE_MIN_ALPHA = 0.8f
     private const val BLOCK_OUTLINE_WIDTH = 2.5f
 
-    fun renderWaypoint(
+    //#if MC < 26.3
+    private const val UNSET_LIGHT_COORDS = -1
+    private var frameTextLightCoords = UNSET_LIGHT_COORDS
+
+    init {
+        LevelExtractionEvents.END_EXTRACTION.register { frameTextLightCoords = UNSET_LIGHT_COORDS }
+    }
+    //#endif
+
+    internal fun renderWaypoint(
         context: LevelRenderContext,
+        geometry: WaypointGeometryBatch,
         renderText: Boolean,
         textWidth: Int,
         visualOrderText: FormattedCharSequence,
@@ -48,14 +67,14 @@ object RenderUtils3D {
     ) {
         val waypointColor = ARGB.color(alpha.coerceIn(0f, 1f), rgb)
         if (openFaces != null) {
-            drawOpenFaces(context, pos, openFaces, rgb, alpha)
+            drawOpenFaces(geometry, pos, openFaces, rgb, alpha)
         } else {
-            drawFilledBox(context, pos, waypointColor)
+            drawFilledBox(geometry, pos, waypointColor)
         }
 
         if (drawLine) {
             drawLineFromCursor(
-                context,
+                geometry,
                 pos,
                 waypointColor,
                 lineWidth
@@ -96,101 +115,183 @@ object RenderUtils3D {
         }
     }
 
-    /**
-     * Draws a filled box at the specified world coordinates.
-     * @param context The world render context.
-     * @param pos The position in the world where the box should be drawn.
-     * @param color The packed ARGB color of the box.
-     */
-    private fun drawFilledBox(
-        context: LevelRenderContext,
-        pos: SboVec,
-        color: Int
-    ) {
-        if (ARGB.alpha(color) == 0) return
+    internal class WaypointGeometryBatch(context: LevelRenderContext) {
+        private var burrowView: OpenBurrowFaces.View? = null
+        fun openFaces(pos: SboVec): List<List<Vec3>>? {
+            val view = burrowView ?: OpenBurrowFaces.View().also { burrowView = it }
+            return view.find(pos)
+        }
 
-        val blockPos = pos.toBlockPos()
-        val camera = context.getCamera().position()
-        context.pushPop {
-            translate(blockPos.x - camera.x, blockPos.y - camera.y, blockPos.z - camera.z)
-            context.submitNodeCollector().submitCustomGeometry(this, SboRenderLayers.QUADS_THROUGH_WALLS) { pose, consumer ->
-                fun vertex(x: Float, y: Float, z: Float) {
-                    consumer.addVertex(pose, x, y, z).setColor(color)
-                }
+        private val camera = context.getCamera()
+        val cameraPos: Vec3 = camera.position()
+        val forward: Vec3 by lazy(LazyThreadSafetyMode.NONE) {
+            Vec3.directionFromRotation(camera.xRot(), camera.yRot())
+        }
 
-                // Emit both faces perpendicular to each axis. The fill layer draws both sides.
-                for (side in 0..1) {
-                    val s = side.toFloat()
-                    vertex(s, 0f, 0f)
-                    vertex(s, 1f, 0f)
-                    vertex(s, 1f, 1f)
-                    vertex(s, 0f, 1f)
+        private val lines = GeometryRun(context, SboRenderLayers.LINES_THROUGH_WALLS)
+        private val fills = GeometryRun(context, SboRenderLayers.QUADS_THROUGH_WALLS)
+        private val linesShareFillPhase = SboRenderLayers.LINES_THROUGH_WALLS.hasBlending()
 
-                    vertex(0f, s, 0f)
-                    vertex(0f, s, 1f)
-                    vertex(1f, s, 1f)
-                    vertex(1f, s, 0f)
+        fun addLine(geometry: WaypointGeometry) {
+            // Blended lines share the fill phase on 26.2. Keep layer switches in submission order.
+            if (linesShareFillPhase) fills.flush()
+            lines.add(geometry)
+        }
 
-                    vertex(0f, 0f, s)
-                    vertex(1f, 0f, s)
-                    vertex(1f, 1f, s)
-                    vertex(0f, 1f, s)
-                }
-            }
+        fun addFill(geometry: WaypointGeometry) {
+            if (linesShareFillPhase) lines.flush()
+            fills.add(geometry)
+        }
+
+        fun flush() {
+            lines.flush()
+            fills.flush()
         }
     }
 
-    /**
-     * Draws the outline of the block at the specified world coordinates and fills only the given parts of its faces.
-     * @param context The world render context.
-     * @param pos The position in the world of the block.
-     * @param openFaces The parts to fill, each one the corners of a convex shape.
-     * @param rgb The RGB color.
-     * @param alpha The alpha value for transparency (0.0 to 1.0), raised so small parts stay easy to see.
-     */
+    private class GeometryRun(private val context: LevelRenderContext, private val layer: RenderType) {
+        private var first: WaypointGeometry? = null
+        private var remaining: ArrayList<WaypointGeometry>? = null
+
+        fun add(geometry: WaypointGeometry) {
+            if (first == null) {
+                first = geometry
+            } else {
+                val entries = remaining ?: ArrayList<WaypointGeometry>().also { remaining = it }
+                entries.add(geometry)
+            }
+        }
+
+        fun flush() {
+            val first = first ?: return
+            val remaining = remaining
+            val renderer = if (remaining == null) {
+                first
+            } else {
+                CustomGeometryRenderer { pose, consumer ->
+                    val blockPose = PoseStack.Pose()
+                    first.emit(pose, blockPose, consumer)
+                    for (entry in remaining) entry.emit(pose, blockPose, consumer)
+                }
+            }
+            context.submitNodeCollector().submitCustomGeometry(context.poseStack(), layer, renderer)
+            this.first = null
+            this.remaining = null
+        }
+    }
+
+    internal interface WaypointGeometry : CustomGeometryRenderer {
+        override fun render(pose: PoseStack.Pose, consumer: VertexConsumer) {
+            emit(pose, pose, consumer)
+        }
+
+        fun emit(pose: PoseStack.Pose, blockPose: PoseStack.Pose, consumer: VertexConsumer)
+    }
+
+    private fun drawFilledBox(geometry: WaypointGeometryBatch, pos: SboVec, color: Int) {
+        if (ARGB.alpha(color) == 0) return
+        geometry.addFill(BoxGeometry(pos.toBlockPos(), geometry.cameraPos, color, outline = false))
+    }
+
     private fun drawOpenFaces(
-        context: LevelRenderContext,
+        geometry: WaypointGeometryBatch,
         pos: SboVec,
         openFaces: List<List<Vec3>>,
         rgb: Int,
         alpha: Float,
     ) {
-        val blockPos = pos.toBlockPos()
-        val camera = context.getCamera().position()
-        val outlineColor = ARGB.opaque(rgb)
-        context.pushPop {
-            translate(blockPos.x - camera.x, blockPos.y - camera.y, blockPos.z - camera.z)
-            context.submitNodeCollector().submitCustomGeometry(this, SboRenderLayers.LINES_THROUGH_WALLS) { pose, consumer ->
+        geometry.addLine(BoxGeometry(pos.toBlockPos(), geometry.cameraPos, ARGB.opaque(rgb), outline = true))
+        if (openFaces.isNotEmpty()) {
+            val fillColor = ARGB.color(alpha.coerceIn(OPEN_FACE_MIN_ALPHA, 1f), rgb)
+            geometry.addFill(OpenFaceGeometry(openFaces, geometry.cameraPos, fillColor))
+        }
+    }
+
+    internal fun drawOutline(context: LevelRenderContext, box: AABB, color: Int) {
+        val outline = BoxGeometry(box, context.getCamera().position(), ARGB.opaque(color))
+        context.submitNodeCollector().submitCustomGeometry(context.poseStack(), RenderTypes.lines(), outline)
+    }
+
+    private class BoxGeometry(
+        private val x: Float, private val y: Float, private val z: Float,
+        private val color: Int, private val outline: Boolean,
+        private val width: Float = 1f, private val height: Float = 1f, private val depth: Float = 1f
+    ) : WaypointGeometry {
+        constructor(pos: BlockPos, camera: Vec3, color: Int, outline: Boolean) : this(
+            (pos.x - camera.x).toFloat(), (pos.y - camera.y).toFloat(), (pos.z - camera.z).toFloat(), color, outline
+        )
+
+        constructor(box: AABB, camera: Vec3, color: Int) : this(
+            (box.minX - camera.x).toFloat(), (box.minY - camera.y).toFloat(), (box.minZ - camera.z).toFloat(),
+            color, true, box.xsize.toFloat(), box.ysize.toFloat(), box.zsize.toFloat()
+        )
+
+        override fun render(pose: PoseStack.Pose, consumer: VertexConsumer) {
+            emit(pose, PoseStack.Pose(), consumer)
+        }
+
+        override fun emit(pose: PoseStack.Pose, blockPose: PoseStack.Pose, consumer: VertexConsumer) {
+            blockPose.set(pose)
+            blockPose.translate(x, y, z)
+            if (outline) {
                 Shapes.block().forAllEdges { x1, y1, z1, x2, y2, z2 ->
                     val nx = (x2 - x1).toFloat()
                     val ny = (y2 - y1).toFloat()
                     val nz = (z2 - z1).toFloat()
-                    consumer.addVertex(pose, x1.toFloat(), y1.toFloat(), z1.toFloat())
-                        .setNormal(pose, nx, ny, nz)
-                        .setColor(outlineColor)
+                    consumer.addVertex(blockPose, x1.toFloat() * width, y1.toFloat() * height, z1.toFloat() * depth)
+                        .setNormal(blockPose, nx, ny, nz)
+                        .setColor(color)
                         .setLineWidth(BLOCK_OUTLINE_WIDTH)
-                    consumer.addVertex(pose, x2.toFloat(), y2.toFloat(), z2.toFloat())
-                        .setNormal(pose, nx, ny, nz)
-                        .setColor(outlineColor)
+                    consumer.addVertex(blockPose, x2.toFloat() * width, y2.toFloat() * height, z2.toFloat() * depth)
+                        .setNormal(blockPose, nx, ny, nz)
+                        .setColor(color)
                         .setLineWidth(BLOCK_OUTLINE_WIDTH)
                 }
+                return
+            }
+
+            fun vertex(x: Float, y: Float, z: Float) {
+                consumer.addVertex(blockPose, x, y, z).setColor(color)
+            }
+
+            // Emit both faces perpendicular to each axis. The fill layer draws both sides.
+            for (side in 0..1) {
+                val s = side.toFloat()
+                vertex(s, 0f, 0f)
+                vertex(s, 1f, 0f)
+                vertex(s, 1f, 1f)
+                vertex(s, 0f, 1f)
+
+                vertex(0f, s, 0f)
+                vertex(0f, s, 1f)
+                vertex(1f, s, 1f)
+                vertex(1f, s, 0f)
+
+                vertex(0f, 0f, s)
+                vertex(1f, 0f, s)
+                vertex(1f, 1f, s)
+                vertex(0f, 1f, s)
             }
         }
+    }
 
-        if (openFaces.isEmpty()) return
-        val fillColor = ARGB.color(alpha.coerceIn(OPEN_FACE_MIN_ALPHA, 1f), rgb)
-        context.submitNodeCollector().submitCustomGeometry(context.poseStack(), SboRenderLayers.QUADS_THROUGH_WALLS) { pose, consumer ->
+    private class OpenFaceGeometry(
+        private val openFaces: List<List<Vec3>>,
+        private val camera: Vec3,
+        private val color: Int,
+    ) : WaypointGeometry {
+        override fun emit(pose: PoseStack.Pose, blockPose: PoseStack.Pose, consumer: VertexConsumer) {
             fun vertex(point: Vec3) {
                 consumer.addVertex(
                     pose,
                     (point.x - camera.x).toFloat(),
                     (point.y - camera.y).toFloat(),
-                    (point.z - camera.z).toFloat()
-                ).setColor(fillColor)
+                    (point.z - camera.z).toFloat(),
+                ).setColor(color)
             }
 
+            // Emit a fan of quads, repeating the last vertex for a trailing triangle.
             for (part in openFaces) {
-                // Emit a fan of quads, repeating the last vertex for a trailing triangle.
                 for (i in 1 until part.size - 1 step 2) {
                     vertex(part[0])
                     vertex(part[i])
@@ -230,56 +331,48 @@ object RenderUtils3D {
             val cameraYaw = camera.yRot()
             val cameraPitch = camera.xRot()
 
-            val textWorldPos = Vec3(pos.x + 0.5, pos.y + 0.5, pos.z + 0.5)
-            val distance = cameraPos.distanceTo(textWorldPos)
-
-            val player = mc.player!!
-            val eyeHeight = player.getEyeHeight(player.pose)
-
             val x = pos.x + 0.5
-            val y = pos.y + worldYOffset
             val z = pos.z + 0.5
+            val lookAlike = Burrows.lookAlike
+            val dynamicScale: Double
+            if (lookAlike) {
+                val player = mc.player!!
+                val cameraEyeY = cameraPos.y + player.getEyeHeight(player.pose)
+                val y = pos.y + worldYOffset
 
-            val dX = x - cameraPos.x
-            val dY = y - (cameraPos.y + eyeHeight)
-            val dZ = z - cameraPos.z
-
-            val distToPlayer = sqrt(dX * dX + dY * dY + dZ * dZ).coerceAtLeast(5.0)
-            val distRender = distToPlayer.coerceAtMost(50.0)
-            val maxTextDistance = (mc.options.renderDistance().get() * 16.0 - 4.0).coerceAtLeast(5.0)
-            val textPos = Vec3(pos.x + 0.5, pos.y + 1.5, pos.z + 0.5)
-            val textOffset = textPos.subtract(cameraPos)
-            val textDistance = textOffset.length()
-            val effectiveDistance = minOf(distance, maxTextDistance)
-
-            val dynamicScale = if (Burrows.lookAlike) {
-                distRender * scale * 0.05
-            } else {
-                max(effectiveDistance, 2.5) * scale
-            }
-
-            val renderPos = if (Burrows.lookAlike) {
+                val dX = x - cameraPos.x
+                val dY = y - cameraEyeY
+                val dZ = z - cameraPos.z
+                val distToPlayer = sqrt(dX * dX + dY * dY + dZ * dZ).coerceAtLeast(5.0)
+                val distRender = distToPlayer.coerceAtMost(50.0)
                 val compression = distRender / distToPlayer
 
-                Vec3(
-                    cameraPos.x + dX * compression,
-                    cameraPos.y + eyeHeight + (y + 20.0 * distToPlayer / 300.0 - (cameraPos.y + eyeHeight)) * compression,
-                    cameraPos.z + dZ * compression
+                dynamicScale = distRender * scale * 0.05
+                translate(
+                    cameraPos.x + dX * compression - cameraPos.x,
+                    cameraEyeY + (y + 20.0 * distToPlayer / 300.0 - cameraEyeY) * compression - cameraPos.y,
+                    cameraPos.z + dZ * compression - cameraPos.z,
                 )
             } else {
-                if (textDistance > maxTextDistance) {
+                val distance = cameraPos.distanceTo(Vec3(x, pos.y + 0.5, z))
+                val maxTextDistance = (mc.options.renderDistance().get() * 16.0 - 4.0).coerceAtLeast(5.0)
+                dynamicScale = max(minOf(distance, maxTextDistance), 2.5) * scale
+
+                val textPos = Vec3(x, pos.y + 1.5, z)
+                val textOffset = textPos.subtract(cameraPos)
+                val textDistance = textOffset.length()
+                val renderPos = if (textDistance > maxTextDistance) {
                     cameraPos.add(textOffset.scale(maxTextDistance / textDistance))
                 } else {
                     textPos
                 }
+                translate(renderPos.x - cameraPos.x, renderPos.y - cameraPos.y, renderPos.z - cameraPos.z)
             }
-
-            translate(renderPos.x - cameraPos.x, renderPos.y - cameraPos.y, renderPos.z - cameraPos.z)
 
             mulPose(Axis.YP.rotationDegrees(-cameraYaw))
             mulPose(Axis.XP.rotationDegrees(cameraPitch))
 
-            if (Burrows.lookAlike) translate(0.0, -screenYOffset * dynamicScale, 0.0)
+            if (lookAlike) translate(0.0, -screenYOffset * dynamicScale, 0.0)
 
             scale(-dynamicScale.toFloat(), -dynamicScale.toFloat(), dynamicScale.toFloat())
 
@@ -306,6 +399,18 @@ object RenderUtils3D {
         linesUp: Int = 0,
         displayMode: Font.DisplayMode = Font.DisplayMode.SEE_THROUGH,
     ) {
+        val visualOrderText = text.visualOrderText
+        drawLabel(context, pos, visualOrderText, mc.font.width(visualOrderText), linesUp, displayMode)
+    }
+
+    fun drawLabel(
+        context: LevelRenderContext,
+        pos: Vec3,
+        visualOrderText: FormattedCharSequence,
+        textWidth: Int,
+        linesUp: Int = 0,
+        displayMode: Font.DisplayMode = Font.DisplayMode.SEE_THROUGH,
+    ) {
         context.pushPop {
             val camera = context.getCamera()
             val cameraPos = camera.position()
@@ -321,9 +426,8 @@ object RenderUtils3D {
             mulPose(Axis.XP.rotationDegrees(cameraPitch))
             scale(-labelScale, -labelScale, labelScale)
 
-            val visualOrderText = text.visualOrderText
             val yOffset = -(mc.font.lineHeight * (linesUp + 1) + linesUp).toFloat()
-            submitText(context, -mc.font.width(visualOrderText) / 2f, yOffset, visualOrderText, -1, true, displayMode)
+            submitText(context, -textWidth / 2f, yOffset, visualOrderText, -1, true, displayMode)
         }
     }
 
@@ -351,7 +455,24 @@ object RenderUtils3D {
         val outlineColor = 0
         val backgroundColor = 0
 
-        val packedLightCoords = mc.entityRenderDispatcher.getPackedLightCoords(mc.player!!, mc.deltaTracker.getGameTimeDeltaPartialTick(true))
+        val packedLightCoords = if (displayMode == Font.DisplayMode.SEE_THROUGH) {
+            // The see-through text shader skips lightmap sampling.
+            LightCoordsUtil.FULL_BRIGHT
+        } else {
+            //#if MC > 26.2
+            //$$ context.levelState().playerRenderState.avatarRenderState?.lightCoords ?: LightCoordsUtil.FULL_BRIGHT
+            //#else
+            if (frameTextLightCoords == UNSET_LIGHT_COORDS) {
+                val player = mc.player
+                frameTextLightCoords = if (player != null) {
+                    mc.entityRenderDispatcher.getPackedLightCoords(player, mc.deltaTracker.getGameTimeDeltaPartialTick(true))
+                } else {
+                    LightCoordsUtil.FULL_BRIGHT
+                }
+            }
+            frameTextLightCoords
+            //#endif
+        }
 
         //#if MC > 26.2
         //$$ context.submitNodeCollector().submitText(context.poseStack(), xOffset, yOffset, visualOrderText, shadow, displayMode, packedLightCoords, color, backgroundColor, outlineColor)
@@ -376,65 +497,36 @@ object RenderUtils3D {
         //#endif
     }
 
-    /**
-     * Draws a line from the player's eyes to a target point in the world.
-     * @param context The world render context.
-     * @param target The target position in the world.
-     * @param color The packed ARGB color of the line.
-     * @param lineWidth The width of the line.
-     */
     private fun drawLineFromCursor(
-        context: LevelRenderContext,
+        geometry: WaypointGeometryBatch,
         target: SboVec,
         color: Int,
-        lineWidth: Float
+        lineWidth: Float,
     ) {
-        val camera = context.getCamera()
-
-        // Any point straight ahead lands on the crosshair and gives the same line on screen. A far one makes a line to
-        // a target behind the player reach the screen edge: from 1 block ahead it passes so close to the camera that
-        // [drawLine] cuts it off in the middle of the screen.
-        val startPos = camera.position()
-            .add(Vec3.directionFromRotation(camera.xRot(), camera.yRot()).scale(CURSOR_LINE_START_DISTANCE))
-
-        val endPos = target.center()
-            .toVec3d()
-            .add(0.0, 0.5, 0.0)
-
-        drawLine(
-            context,
-            startPos,
-            endPos,
-            color,
-            lineWidth
-        )
+        // A point straight ahead lands on the crosshair. Starting farther away lets a line to a target
+        // behind the camera reach the screen edge before the near plane cuts it off.
+        val startPos = geometry.cameraPos.add(geometry.forward.scale(CURSOR_LINE_START_DISTANCE))
+        val endPos = target.center().toVec3d().add(0.0, 0.5, 0.0)
+        drawLine(geometry, startPos, endPos, color, lineWidth)
     }
 
-    /**
-     * Draws a line from a start point to a target point in the world. The part behind the camera is cut off.
-     * @param context The world render context.
-     * @param startPos The start position in the world.
-     * @param endPos The end position in the world.
-     * @param color The packed ARGB color of the line.
-     * @param lineWidth The width of the line.
-     */
-    fun drawLine(
-        context: LevelRenderContext,
+    /** Queues a world-space line, clipping the portion behind the camera's near plane. */
+    internal fun drawLine(
+        geometry: WaypointGeometryBatch,
         startPos: Vec3,
         endPos: Vec3,
         color: Int,
-        lineWidth: Float
+        lineWidth: Float,
     ) {
-        val camera = context.getCamera()
-
+        val cameraPos = geometry.cameraPos
+        val forward = geometry.forward
         // Made camera relative in doubles: world coordinates as floats lose precision far from 0 0.
-        var start = startPos.subtract(camera.position())
-        var end = endPos.subtract(camera.position())
+        var start = startPos.subtract(cameraPos)
+        var end = endPos.subtract(cameraPos)
 
         // The lines shader widens a line on screen from its projected end points. An end point behind the camera
         // projects to a flipped, meaningless spot, which made the line wobble whenever its target was behind the
         // player. Cut the line at a plane just in front of the camera, the part behind it is not visible anyway.
-        val forward = Vec3.directionFromRotation(camera.xRot(), camera.yRot())
         val startDepth = start.dot(forward)
         val endDepth = end.dot(forward)
         if (startDepth < LINE_NEAR_PLANE && endDepth < LINE_NEAR_PLANE) return
@@ -449,25 +541,25 @@ object RenderUtils3D {
         // Only its axis matters, so it points away from the camera: position + normal then never lands behind it.
         var dir = end.subtract(start).normalize()
         if (dir.dot(forward) < 0) dir = dir.reverse()
-        val nx = dir.x.toFloat()
-        val ny = dir.y.toFloat()
-        val nz = dir.z.toFloat()
+        geometry.addLine(LineGeometry(start, end, dir, color, lineWidth))
+    }
 
-        context.submitNodeCollector().submitCustomGeometry(
-            context.poseStack(),
-            SboRenderLayers.LINES_THROUGH_WALLS
-        ) { pose, consumer ->
-            consumer
-                .addVertex(pose, start.x.toFloat(), start.y.toFloat(), start.z.toFloat())
-                .setNormal(pose, nx, ny, nz)
-                .setColor(color)
-                .setLineWidth(lineWidth)
-
-            consumer
-                .addVertex(pose, end.x.toFloat(), end.y.toFloat(), end.z.toFloat())
-                .setNormal(pose, nx, ny, nz)
-                .setColor(color)
-                .setLineWidth(lineWidth)
+    private class LineGeometry(
+        private val start: Vec3,
+        private val end: Vec3,
+        private val direction: Vec3,
+        private val color: Int,
+        private val width: Float,
+    ) : WaypointGeometry {
+        override fun emit(pose: PoseStack.Pose, blockPose: PoseStack.Pose, consumer: VertexConsumer) {
+            fun vertex(point: Vec3) {
+                consumer.addVertex(pose, point.x.toFloat(), point.y.toFloat(), point.z.toFloat())
+                    .setNormal(pose, direction.x.toFloat(), direction.y.toFloat(), direction.z.toFloat())
+                    .setColor(color)
+                    .setLineWidth(width)
+            }
+            vertex(start)
+            vertex(end)
         }
     }
 

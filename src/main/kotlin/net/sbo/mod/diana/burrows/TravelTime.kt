@@ -75,7 +75,10 @@ object TravelTime {
 
     private class Surface(val minX: Int, val minZ: Int, val sizeX: Int, val sizeZ: Int, val topY: ByteArray, val treeTops: BitSet)
 
-    private val surface: Surface? by lazy { loadSurface() }
+    // JVM class initialization defers decompression until the first route and publishes the result once.
+    private object SurfaceHolder {
+        @JvmField val surface = loadSurface()
+    }
 
     // The trip since the last dig: where it started, the player's position every tick since and the warp it landed on
     private var tripFrom: SboVec? = null
@@ -141,7 +144,7 @@ object TravelTime {
         val dz = to.z - from.z
         val blocks = hypot(dx, dz)
         val seconds = FLY_SECONDS + SECONDS_PER_BLOCK * blocks
-        val surface = surface ?: return seconds
+        val surface = SurfaceHolder.surface ?: return seconds
 
         val steps = max(2, (blocks / STEP_BLOCKS).toInt())
         var known = 0
@@ -188,11 +191,12 @@ object TravelTime {
 
     @SboEvent
     fun onBurrowDug(event: BurrowDugEvent) {
-        val dug = DianaEvents.lastBlockClicked ?: return
-        tripFrom?.let { learn(it, dug) }
+        val now = System.nanoTime()
+        val dug = DianaEvents.confirmedDigBlock(now)
+        if (dug != null) tripFrom?.let { learn(it, dug) }
         // After the last burrow of a chain the spade is used to find the next one, that isn't a trip
-        tripFrom = dug.takeIf { event.currentBurrow < event.maxBurrow && World.isInHub() }
-        tripStartNanos = System.nanoTime()
+        tripFrom = dug?.takeIf { event.currentBurrow < event.maxBurrow && World.isInHub() }
+        tripStartNanos = now
         ticks = 0
         landedOn = null
     }

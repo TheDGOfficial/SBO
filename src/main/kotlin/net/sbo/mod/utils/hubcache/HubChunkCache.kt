@@ -61,6 +61,8 @@ object HubChunkCache {
     private var levelChangedAt = System.nanoTime()
     /** A level that was already checked and gets no fake chunks (not a cached world, or Bobby runs in it). */
     private var skippedLevel: ClientLevel? = null
+    private var cachedAreaOption: Array<String>? = null
+    private var normalizedAreas: Set<String> = emptySet()
     private var lastAreas: Set<String> = emptySet()
     private var lastWorkEverywhere = Performance.chunkCacheWorkEverywhere
     private var lastIslandOnly = Performance.chunkCacheHubIslandOnly
@@ -322,9 +324,18 @@ object HubChunkCache {
         )
     }
 
-    // One area per line, commas also split since no area name has one
-    private fun cachedAreas(): Set<String> =
-        Performance.chunkCacheAreas.asSequence().flatMap { it.split(',') }.mapNotNullTo(HashSet()) { it.trim().lowercase().ifEmpty { null } }
+    private fun cachedAreas(): Set<String> {
+        val option = Performance.chunkCacheAreas
+        if (option !== cachedAreaOption) {
+            if (!option.contentEquals(cachedAreaOption)) {
+                // One area per line, commas also split since no area name has one.
+                normalizedAreas = option.asSequence().flatMap { it.split(',') }
+                    .mapNotNullTo(HashSet()) { it.trim().lowercase().ifEmpty { null } }
+            }
+            cachedAreaOption = option
+        }
+        return normalizedAreas
+    }
 
     private fun isAreaCached(area: String, areas: Set<String>, workEverywhere: Boolean): Boolean =
         workEverywhere || area in areas

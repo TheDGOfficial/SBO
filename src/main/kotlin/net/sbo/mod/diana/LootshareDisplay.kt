@@ -3,7 +3,9 @@ package net.sbo.mod.diana
 import net.fabricmc.fabric.api.client.rendering.v1.level.LevelRenderContext
 import net.fabricmc.fabric.api.client.rendering.v1.level.LevelRenderEvents
 import net.minecraft.client.gui.Font
+import net.minecraft.locale.Language
 import net.minecraft.network.chat.Component
+import net.minecraft.util.FormattedCharSequence
 import net.minecraft.world.entity.Entity
 import net.minecraft.world.entity.EntityAttachment
 import net.minecraft.world.entity.LivingEntity
@@ -28,6 +30,7 @@ import net.sbo.mod.utils.events.impl.entity.EntityLoadEvent
 import net.sbo.mod.utils.events.impl.entity.EntityUnloadEvent
 import net.sbo.mod.utils.events.impl.game.StartAttackingEvent
 import net.sbo.mod.utils.events.impl.game.WorldChangeEvent
+import net.sbo.mod.utils.render.FontMetrics
 import net.sbo.mod.utils.render.RenderUtils3D
 import net.sbo.mod.utils.math.NumberUtil.formatNumber
 import java.util.concurrent.TimeUnit
@@ -77,7 +80,26 @@ object LootshareDisplay : LevelRenderEvents.CollectSubmits {
         ;
 
         val overlayText = format + text
-        val label: Component = Component.literal(text).withStyle { it.withColor(color).withStrikethrough(strikethrough) }
+        private val label: Component = Component.literal(text).withStyle { it.withColor(color).withStrikethrough(strikethrough) }
+        private var labelLanguage: Language? = null
+        private var labelFont: Font? = null
+        private var labelFontGeneration = -1
+        private var visualOrderText = FormattedCharSequence.EMPTY
+        private var labelWidth = 0
+
+        fun drawLabel(context: LevelRenderContext, pos: Vec3) {
+            val language = Language.getInstance()
+            val font = mc.font
+            val generation = FontMetrics.generation
+            if (language !== labelLanguage || font !== labelFont || generation != labelFontGeneration) {
+                visualOrderText = label.visualOrderText
+                labelWidth = font.width(visualOrderText)
+                labelLanguage = language
+                labelFont = font
+                labelFontGeneration = generation
+            }
+            RenderUtils3D.drawLabel(context, pos, visualOrderText, labelWidth, displayMode = Font.DisplayMode.NORMAL)
+        }
     }
 
     internal fun statusFor(ownership: RareMobOwnership?, damageMet: Boolean, debug: Boolean): LootshareStatus? = when {
@@ -136,6 +158,10 @@ object LootshareDisplay : LevelRenderEvents.CollectSubmits {
         var lastSplashCandidate: String? = null
     }
 
+    internal class Encounter(val id: Long, val type: RareMob)
+
+    private var nextEncounterId = 0L
+
     private class Target(val mob: LivingEntity, val type: RareMob) {
         var ownership: RareMobOwnership? = null
         var nameStand: ArmorStand? = null
@@ -145,6 +171,7 @@ object LootshareDisplay : LevelRenderEvents.CollectSubmits {
             }
         var maxHealth: Double? = null
         var diagnostics: TargetDiagnostics? = null
+        var encounter = Encounter(++nextEncounterId, type)
         var damage = MeleeDamage()
         var announced = false
         var lootshareConsumed = false
@@ -225,7 +252,14 @@ object LootshareDisplay : LevelRenderEvents.CollectSubmits {
             targets.values.forEach { it.announceLootshare() }
             for (target in trackedTargets()) {
                 val total = target.damage.takeDeathTotal(now) ?: continue
-                if (RareMobs.lootshareDamageMessage && PartyFinderManager.isInParty) sleep(1000) { Chat.pc("Dealt ${formatNumber(total)} damage") }
+                val stand = target.nameStand ?: continue
+                fun canReport() = RareMobs.lootshareDamageMessage && PartyFinderManager.isInParty &&
+                    DianaMobDetect.canReportPartyDamage(stand, target.type, target.ownership)
+                if (canReport()) {
+                    sleep(1000) {
+                        Chat.pc("Dealt ${formatNumber(total)} damage", sendIf = ::canReport)
+                    }
+                }
             }
             removedTargets.removeIf {
                 if (now - it.removedNanos <= RESPAWN_WINDOW_NS) return@removeIf false
@@ -258,14 +292,18 @@ object LootshareDisplay : LevelRenderEvents.CollectSubmits {
         removedTargets.add(target)
     }
 
+    internal val newestEncounter: Encounter?
+        get() = targets.values.asSequence().filter { it.isEnabled }.maxByOrNull { it.encounter.id }?.encounter
+
     /** Rare mobs around you right now, including your own, for the party overlay. */
     internal val rareMobsAround: List<RareMob> get() = targets.values.asSequence().filter { it.isEnabled }.map { it.type }
         .toList()
 
-    /** Whether you spawned one of the rare mobs around you, the debug test mode treats them as someone else's. */
-    val ownMobAround: Boolean get() = targets.values.any { it.own && it.isEnabled && !Debug.lootshareDisplayTest }
+    internal fun ownsEncounter(id: Long) = !Debug.lootshareDisplayTest &&
+        targets.values.any { it.encounter.id == id && it.own && it.isEnabled }
 
-    val lootsharedAny: Boolean get() = targets.values.any { it.lootshareStatus == LootshareStatus.SECURED }
+    internal fun lootsharedEncounter(id: Long) =
+        targets.values.any { it.encounter.id == id && it.lootshareStatus == LootshareStatus.SECURED }
 
     /** Queue the damage report for this fight and return whether it earned a new lootshare. */
     internal fun onMobDeath(name: String, deathStand: ArmorStand): Boolean {
@@ -290,12 +328,12 @@ object LootshareDisplay : LevelRenderEvents.CollectSubmits {
     /** Whether labels and overlay status are shown right now. */
     private fun isShown() = RareMobs.lootshareDisplay && (PartyFinderManager.isInParty || Debug.lootshareDisplayTest)
 
-    private fun isTrackingEnabled() = RareMobs.lootshareDisplay || RareMobs.lootshareDamageMessage
+    private fun isTrackingEnabled() = RareMobs.lootshareDisplay || RareMobs.lootshareMessage || RareMobs.lootshareDamageMessage
 
     /** Lootshare status line shown under the mythos mob overlay line of [nameStand], null when that mob has no label. */
     fun overlayStatus(nameStand: ArmorStand): String? {
         if (!isShown()) return null
-        return targets.values.firstOrNull { it.nameStand === nameStand }?.lootshareStatus?.overlayText
+        return targets.values.firstOrNull { it.nameStand === nameStand && !DianaMobBodies.skipVisuals(it.mob) }?.lootshareStatus?.overlayText
     }
 
     @SboEvent
@@ -458,16 +496,17 @@ object LootshareDisplay : LevelRenderEvents.CollectSubmits {
         diagnostics?.previousBodyId = old.mob.id
         old.updateOwnership(now)
         if (old.own) ownership = RareMobOwnership.OWN
+        encounter = old.encounter
         damage = old.damage
         maxHealth = old.maxHealth
         announced = old.announced
     }
 
     private fun Target.announceLootshare() {
-        // Wait until labels are shown, so a lootshare while the party state is still unknown is sent once it is known
-        if (announced || lootshareStatus != LootshareStatus.SECURED || !isShown()) return
+        if (announced || !RareMobs.lootshareMessage || lootshareStatus != LootshareStatus.SECURED) return
+        // Party state can arrive after the first hit. Retry until we can announce.
+        if (!PartyFinderManager.isInParty && !Debug.lootshareDisplayTest) return
         announced = true
-        if (!RareMobs.lootshareMessage) return
         val text = TextUtil.joinLines(RareMobs.lootshareText).ifEmpty { DEFAULT_TEXT }.replace("{mob}", type.display).replace('&', '§')
         // The debug test mode only tells you, it does not message the party
         if (Debug.lootshareDisplayTest) Chat.chat("§6[SBO] §b$text §7$MARKER")
@@ -476,17 +515,19 @@ object LootshareDisplay : LevelRenderEvents.CollectSubmits {
 
     private fun Target.updateNameStand() {
         if (damage.deathConfirmed) return
+        // A tracked body with no match is a cached miss. Never let the legacy proximity
+        // search claim another body's stand in that case. Keep the old path for other entities.
+        val body = DianaMobBodies.filteredBody(mob)
         val cached = nameStand
-        val cachedHealth = cached?.takeIf { it.isValidEntityInHub() }?.let { healthOn(it, type) }
-        val stand = if (cached != null && cachedHealth != null) {
-            maxHealth = cachedHealth
-            cached
-        } else {
-            nameStand = findNameStand()
-            val found = nameStand ?: return
-            maxHealth = healthOn(found, type)
-            found
+        val cachedHealth = if (body == null && cached != null && cached.isValidEntityInHub()) healthOn(cached, type) else null
+        val stand = when {
+            body != null -> body.stand?.takeIf { it.isValidEntityInHub() }
+            cachedHealth != null -> cached
+            else -> findNameStand()
         }
+        nameStand = stand
+        if (stand == null) return
+        maxHealth = cachedHealth ?: healthOn(stand, type) ?: return
 
         // Smooth the height so the trailing stand can't make the label jitter, the position itself comes from the mob
         val nameTag = stand.attachments.get(EntityAttachment.NAME_TAG, 0, stand.yRot)
@@ -571,15 +612,10 @@ object LootshareDisplay : LevelRenderEvents.CollectSubmits {
         val partialTick = mc.deltaTracker.getGameTimeDeltaPartialTick(true)
 
         targets.values.forEach { target ->
-            if (target.mob.isInvisible) return@forEach
+            if (target.mob.isInvisible || DianaMobBodies.skipVisuals(target.mob)) return@forEach
             val status = target.lootshareStatus ?: return@forEach
             val pos = target.mob.getPosition(partialTick)
-            RenderUtils3D.drawLabel(
-                context,
-                Vec3(pos.x, pos.y + target.labelHeight + LABEL_GAP, pos.z),
-                status.label,
-                displayMode = Font.DisplayMode.NORMAL,
-            )
+            status.drawLabel(context, Vec3(pos.x, pos.y + target.labelHeight + LABEL_GAP, pos.z))
         }
     }
 }

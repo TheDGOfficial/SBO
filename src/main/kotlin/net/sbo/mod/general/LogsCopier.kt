@@ -14,30 +14,35 @@ import net.sbo.mod.SBO.mc
 import net.sbo.mod.utils.chat.Chat
 import net.sbo.mod.utils.http.Http
 import net.sbo.mod.utils.http.Http.getString
+import java.io.BufferedReader
 import java.net.URI
 import java.nio.file.Files
 import java.nio.file.Path
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import java.util.Locale
 import java.util.zip.GZIPInputStream
-import kotlin.Pair
-import kotlin.text.MatchResult
-import kotlin.use
+import kotlin.streams.asSequence
 
 object LogsCopier {
+    private val filePattern = Regex("""(\d{4}-\d{2}-\d{2})-(\d+)\.log\.gz""")
+    private val timePattern = Regex("""\[(\d{2}:\d{2}):\d{2}]""")
+    private val formatter = DateTimeFormatter.ofPattern("HH:mm", Locale.ROOT)
+
+    private fun <T> readArchive(file: Path, read: (BufferedReader) -> T): T =
+        Files.newInputStream(file).use { input ->
+            GZIPInputStream(input).use { gzip -> gzip.bufferedReader().use(read) }
+        }
+
     fun getLogFiles(): Map<String, Path> {
         val logsDir = FabricLoader.getInstance().gameDir.resolve("logs")
-        val filePattern = Regex("""(\d{4}-\d{2}-\d{2})-(\d+)\.log\.gz""")
-        val timePattern = Regex("""\[(\d{2}:\d{2}):\d{2}]""")
-        val formatter = DateTimeFormatter.ofPattern("HH:mm")
-
         return buildMap {
             put("latest", logsDir.resolve("latest.log"))
 
             if (!Files.isDirectory(logsDir)) return@buildMap
 
             val archives = Files.list(logsDir).use { files ->
-                files.toList()
+                files.asSequence()
                     .mapNotNull { file ->
                         val match = filePattern.matchEntire(file.fileName.toString())
                             ?: return@mapNotNull null
@@ -52,19 +57,16 @@ object LogsCopier {
                         }
                     )
                     .take(5)
+                    .toList()
             }
 
             archives.forEach { (file, match) ->
                 val date = match.groupValues[1]
 
                 val time = runCatching {
-                    GZIPInputStream(Files.newInputStream(file))
-                        .bufferedReader()
-                        .useLines { lines ->
-                            lines.firstNotNullOfOrNull {
-                                timePattern.find(it)?.groupValues?.get(1)
-                            }
-                        }
+                    readArchive(file) { reader ->
+                        reader.lineSequence().firstNotNullOfOrNull { timePattern.find(it)?.groupValues?.get(1) }
+                    }
                 }.getOrNull() ?: Files.getLastModifiedTime(file)
                     .toInstant()
                     .atZone(ZoneId.systemDefault())
@@ -93,9 +95,7 @@ object LogsCopier {
 
         // Read the logs if it's in a .gz
         val logs = if (logsFile.toString().endsWith(".gz")) {
-            GZIPInputStream(Files.newInputStream(logsFile))
-                .bufferedReader()
-                .use { it.readText() }
+            readArchive(logsFile) { it.readText() }
         } else { // Read it normally if it's the latest log
             Files.readString(logsFile)
         }

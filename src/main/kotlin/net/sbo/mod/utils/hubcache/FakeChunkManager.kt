@@ -2,7 +2,7 @@ package net.sbo.mod.utils.hubcache
 
 import it.unimi.dsi.fastutil.longs.Long2ObjectMaps
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap
-import it.unimi.dsi.fastutil.longs.LongArrayList
+import it.unimi.dsi.fastutil.longs.LongLinkedOpenHashSet
 import net.minecraft.client.multiplayer.ClientChunkCache
 import net.minecraft.client.multiplayer.ClientLevel
 import net.minecraft.core.SectionPos
@@ -11,8 +11,9 @@ import net.minecraft.world.level.LightLayer
 import net.minecraft.world.level.chunk.LevelChunk
 import net.minecraft.world.level.chunk.status.ChunkStatus
 import net.sbo.mod.SBO.mc
-import java.util.concurrent.TimeUnit
 import net.sbo.mod.settings.categories.Performance
+import java.util.PriorityQueue
+import java.util.concurrent.TimeUnit
 
 fun renderHubIslandOnlyEnabled(): Boolean = Performance.chunkCacheRenderHubIslandOnly
 
@@ -40,9 +41,16 @@ class FakeChunkManager internal constructor(
     private var hasFakeChunks = false
     /** Client render distance around the player, fake chunks only live inside it. */
     private val view = ChunkSquare()
-    /** Real chunks copied right before vanilla unloads them, faked once vanilla is done. */
-    private val pendingReplacements = LongArrayList()
-    private var dirty = true
+    /** Captured before vanilla unloads them, eligible for replacement once its callback returns. */
+    private val pendingReplacements = LongLinkedOpenHashSet()
+    private var remainingLoadNanos = LOAD_BUDGET_NANOS
+    private val installs = PriorityQueue(compareBy<Long> { key ->
+        val dx = ChunkPos.getX(key) - view.centerX
+        val dz = ChunkPos.getZ(key) - view.centerZ
+        dx * dx + dz * dz
+    })
+    private var nextViewIndex = 0
+    private var rescanView = true
 
     private val lightColumns = level.lightEngine as FakeLightColumnsExt
     private val blockLight = FakeLightExt.get(level.lightEngine.getLayerListener(LightLayer.BLOCK))
@@ -57,7 +65,7 @@ class FakeChunkManager internal constructor(
     /** Saved chunks from [ChunkCacheDisk] were added to the [store], show the ones in view. */
     fun onStoreLoaded() {
         dropOutsideArea()
-        dirty = true
+        rescanView = true
     }
 
     private fun dropOutsideArea() {
@@ -76,42 +84,66 @@ class FakeChunkManager internal constructor(
         val player = mc.player ?: return
         val center = player.chunkPosition()
         val moved = view.update(center.x(), center.z(), mc.options.renderDistance().get()) { x, z -> unload(x, z, false) }
-        if (moved || dirty) loadMissing()
+        if (moved || rescanView) {
+            // The queue's ordering depends on the view center. Rediscover candidates in the new view.
+            installs.clear()
+            nextViewIndex = 0
+            rescanView = false
+        }
+        // Packet callbacks since the previous end tick share this tick's allowance.
+        substitutePending()
+        if (remainingLoadNanos > 0) installMissing()
+        remainingLoadNanos = LOAD_BUDGET_NANOS
     }
 
-    /** Nearest first. */
-    private fun loadMissing() {
-        dirty = false
+    /** Keep already visible terrain ready before the renderer processes the unload. */
+    fun substitutePending() {
+        if (pendingReplacements.isEmpty() || remainingLoadNanos <= 0) return
+        val start = System.nanoTime()
+        while (!pendingReplacements.isEmpty() && System.nanoTime() - start < remainingLoadNanos) {
+            installIfMissing(pendingReplacements.removeFirstLong())
+        }
+        remainingLoadNanos -= System.nanoTime() - start
+    }
+
+    /** Discover candidates once per view, then install them nearest first across ticks. */
+    private fun installMissing() {
         if (store.isEmpty()) return
-        val missing = LongArrayList()
-        for (x in view.centerX - view.radius..view.centerX + view.radius) {
-            for (z in view.centerZ - view.radius..view.centerZ + view.radius) {
-                val key = ChunkPos.pack(x, z)
-                if (fakeChunks.containsKey(key) || !store.containsKey(key) || !inArea(x, z)) continue
-                if (chunkCache.getChunk(x, z, ChunkStatus.FULL, false) != null) continue
-                missing.add(key)
-            }
-        }
-        if (missing.isEmpty) return
+        val width = 2 * view.radius + 1
+        val viewSize = width * width
+        if (nextViewIndex == viewSize && installs.isEmpty()) return
 
-        val sorted = missing.toLongArray().sortedBy {
-            val dx = ChunkPos.getX(it) - view.centerX
-            val dz = ChunkPos.getZ(it) - view.centerZ
-            dx * dx + dz * dz
+        val deadline = System.nanoTime() + remainingLoadNanos
+        while (nextViewIndex < viewSize) {
+            if (System.nanoTime() >= deadline) return
+            val index = nextViewIndex++
+            val x = view.centerX - view.radius + index / width
+            val z = view.centerZ - view.radius + index % width
+            queueInstall(ChunkPos.pack(x, z))
         }
-        val deadline = System.nanoTime() + LOAD_BUDGET_NANOS
-        for (key in sorted) {
-            if (System.nanoTime() > deadline) {
-                dirty = true
-                return
-            }
-            loadFromStore(ChunkPos.getX(key), ChunkPos.getZ(key))
+        while (installs.isNotEmpty()) {
+            if (System.nanoTime() >= deadline) return
+            installIfMissing(installs.remove())
         }
     }
 
-    private fun loadFromStore(chunkX: Int, chunkZ: Int) {
+    private fun queueInstall(key: Long) {
+        if (!store.containsKey(key) || fakeChunks.containsKey(key)) return
+        val x = ChunkPos.getX(key)
+        val z = ChunkPos.getZ(key)
+        if (!view.contains(x, z) || !inArea(x, z)) return
+        if (chunkCache.getChunk(x, z, ChunkStatus.FULL, false) != null) return
+        installs.add(key)
+    }
+
+    private fun installIfMissing(key: Long) {
+        val chunkX = ChunkPos.getX(key)
+        val chunkZ = ChunkPos.getZ(key)
+        if (!view.contains(chunkX, chunkZ) || fakeChunks.containsKey(key)) return
         if (HubChunkCache.hidesChunk(chunkX, chunkZ)) return
-        val snapshot = store[ChunkPos.pack(chunkX, chunkZ)] ?: return
+        // A real chunk can arrive while a replacement waits for the next tick.
+        if (chunkCache.getChunk(chunkX, chunkZ, ChunkStatus.FULL, false) != null) return
+        val snapshot = store[key] ?: return
         val chunk = snapshot.createChunk(level, chunkX, chunkZ) ?: return
         load(chunkX, chunkZ, chunk, snapshot)
     }
@@ -178,16 +210,6 @@ class FakeChunkManager internal constructor(
         if (view.contains(chunkX, chunkZ)) pendingReplacements.add(key)
     }
 
-    fun substitutePending() {
-        if (pendingReplacements.isEmpty) return
-        for (i in 0..<pendingReplacements.size) {
-            val key = pendingReplacements.getLong(i)
-            if (fakeChunks.containsKey(key)) continue
-            loadFromStore(ChunkPos.getX(key), ChunkPos.getZ(key))
-        }
-        pendingReplacements.clear()
-    }
-
     /** Vanilla replaced its chunk storage (view radius change), tell it about the fake chunks again. */
     fun remarkAllLoaded() {
         synchronized(fakeChunks) {
@@ -219,6 +241,7 @@ class FakeChunkManager internal constructor(
         fakeChunks.clear()
         hasFakeChunks = false
         pendingReplacements.clear()
+        installs.clear()
     }
 
     private fun inArea(chunkX: Int, chunkZ: Int): Boolean = !hubIslandOnly || HubIsland.contains(chunkX, chunkZ)

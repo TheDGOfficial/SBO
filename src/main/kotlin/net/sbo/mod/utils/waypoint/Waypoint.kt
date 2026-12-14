@@ -8,7 +8,6 @@ import net.minecraft.world.phys.Vec3
 import net.sbo.mod.SBO.mc
 import net.sbo.mod.diana.RareMob
 import net.sbo.mod.diana.burrows.ChainTracker
-import net.sbo.mod.diana.burrows.OpenBurrowFaces
 import net.sbo.mod.settings.categories.Burrows
 import net.sbo.mod.settings.categories.Warps
 import net.sbo.mod.utils.Player
@@ -18,6 +17,7 @@ import net.sbo.mod.utils.render.FontMetrics
 import net.sbo.mod.utils.render.RenderUtils3D
 import java.time.Duration
 import java.util.UUID
+import java.util.concurrent.TimeUnit
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
 import net.sbo.mod.diana.DianaState
@@ -66,6 +66,11 @@ class Waypoint(
     var pos: SboVec = SboVec(this.x, this.y, this.z)
     var hidden: Boolean = false
     val creationNs: Long = System.nanoTime()
+    internal var dianaChainIds: Set<Int> = emptySet()
+    internal var dianaObservationDeadline: Long? = null
+
+    internal fun observationDeadline(): Long =
+        dianaObservationDeadline ?: creationNs + TimeUnit.SECONDS.toNanos(ttl)
     private var formatted: Boolean = false
     var distanceToPlayer: Double = 0.0
         private set
@@ -113,6 +118,12 @@ class Waypoint(
         this.timesDug > other.timesDug || this.userInteractedWith && !other.userInteractedWith
 
     fun carryOverState(other: Waypoint) {
+        if (text != "Start") {
+            dianaChainIds += other.dianaChainIds
+            if (dianaChainIds.isEmpty()) {
+                dianaObservationDeadline = minOf(observationDeadline(), other.observationDeadline())
+            }
+        }
         val otherTimesDug = other.timesDug
 
         if (otherTimesDug > this.timesDug) {
@@ -248,7 +259,7 @@ class Waypoint(
     /** Which burrow of the chain a spade or arrow guess is, like " (3/10)", on the main line with and without Look Alike. */
     private fun getChainStepText(): String {
         if (!Burrows.showChainStep || this.type != "guess" && this.type != "arrow") return ""
-        val step = ChainTracker.stepAt(this.pos) ?: return ""
+        val step = ChainTracker.stepAt(this) ?: return ""
         return " §7${step.step}/${step.max}"
     }
 
@@ -327,19 +338,20 @@ class Waypoint(
 
     fun isOlderThan(duration: Duration): Boolean = this.creationNs + duration.toNanos() < System.nanoTime()
 
-    private fun getOpenFaces(): List<List<Vec3>>? {
+    private fun getOpenFaces(geometry: RenderUtils3D.WaypointGeometryBatch): List<List<Vec3>>? {
         if (!Burrows.avoidDeadMobHitbox) return null
         if (type != "burrow" && type != "guess" && type != "arrow") return null
-        return OpenBurrowFaces.find(pos.toBlockPos())
+        return geometry.openFaces(pos)
     }
 
-    fun render(context: LevelRenderContext) {
+    internal fun render(context: LevelRenderContext, geometry: RenderUtils3D.WaypointGeometryBatch) {
         if (!this.formatted || this.hidden) return
 
         updateVisualText()
 
         RenderUtils3D.renderWaypoint(
             context,
+            geometry,
             this.hasText && Burrows.waypointText,
             this.textWidth,
             visualOrderText,
@@ -352,7 +364,7 @@ class Waypoint(
             this.line,
             Burrows.dianaLineWidth.toFloat(),
             if (type == "subGuess") false else Burrows.showBeaconBeam,
-            getOpenFaces()
+            getOpenFaces(geometry)
         )
     }
 }

@@ -4,7 +4,6 @@ import net.minecraft.client.player.LocalPlayer
 import net.minecraft.util.Mth
 import net.sbo.mod.diana.DianaState
 import net.sbo.mod.settings.categories.Tools
-import net.sbo.mod.utils.events.annotations.SboModule
 import net.sbo.mod.utils.game.ItemLookup
 import net.sbo.mod.utils.game.World
 import java.awt.geom.Rectangle2D
@@ -12,7 +11,6 @@ import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.sin
 
-@SboModule
 object RiftAccessBlocker {
 
     private const val AOTV = "ASPECT_OF_THE_VOID"
@@ -35,8 +33,6 @@ object RiftAccessBlocker {
         val forward: Float,
         val sideways: Float
     )
-
-    fun init() {}
 
     private fun isInProtectedArea(x: Double, z: Double): Boolean {
         return World.isInHub() &&
