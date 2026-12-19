@@ -94,12 +94,12 @@ def reports(run_id, sha):
 def baseline(base):
     if not SHA.fullmatch(base):
         raise ValueError("Invalid base SHA")
-    runs = api(f"actions/workflows/build.yml/runs?event=push&branch=dev&head_sha={base}&status=success")
+    runs = api(f"actions/workflows/build.yml/runs?event=push&branch=sbo-sarif-live-base&head_sha={base}&status=success")
     for run in runs["workflow_runs"]:
         if (run["head_sha"] == base and run["path"] == WORKFLOW and run["conclusion"] == "success"
-                and run["event"] == "push" and run["head_branch"] == "dev"):
+                and run["event"] == "push" and run["head_branch"] == "sbo-sarif-live-base"):
             return reports(run["id"], base)
-    raise ValueError("No matching dev run")
+    raise ValueError("No matching sbo-sarif-live-base run")
 
 
 def comparison(base, sha, current):
@@ -158,7 +158,7 @@ def link(path, line, sha):
 def summary(groups, sha, base):
     lines = ["## Static analysis", ""]
     if base:
-        lines.append(f"Compared with dev at {code(base[:8])}." if "New" in groups else
+        lines.append(f"Compared with sbo-sarif-live-base at {code(base[:8])}." if "New" in groups else
                      "No complete baseline available. Showing all current findings.")
     lines += ["", "| Analyzer | " + " | ".join(groups) + " |", "|---|" + "---:|" * len(groups)]
     for tool, label in TOOLS.items():
@@ -192,9 +192,9 @@ def pull_request(run):
     pr, = [p for p in pages("pulls?" + query) if p["head"]["repo"]
            and p["head"]["repo"]["id"] == source["id"]
            and p["head"]["ref"] == run["head_branch"] and p["head"]["sha"] == run["head_sha"]]
-    if (pr["base"]["repo"]["full_name"] != repo or pr["base"]["ref"] != "dev"
+    if (pr["base"]["repo"]["full_name"] != repo or pr["base"]["ref"] != "sbo-sarif-live-base"
             or pr["state"] != "open" or not SHA.fullmatch(pr["merge_commit_sha"] or "")):
-        raise ValueError("Not an open dev PR with a test merge")
+        raise ValueError("Not an open sbo-sarif-live-base PR with a test merge")
     return pr
 
 
@@ -288,11 +288,11 @@ def comment(run, report):
     if report["truncated"]:
         lines.extend(["", f"Showing the first {MAX_ROWS} locations."])
     url = f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{run['id']}"
-    lines.extend(["", f"[Full PR build summary]({url}) · Compared with dev at {code(pr['base']['sha'][:8])}."])
+    lines.extend(["", f"[Full PR build summary]({url}) · Compared with sbo-sarif-live-base at {code(pr['base']['sha'][:8])}."])
     body = "\n".join(lines)
     live = api(f"pulls/{number}")
     if (live["state"] != "open" or live["merge_commit_sha"] != report["merge"]
-            or live["head"]["sha"] != run["head_sha"] or live["base"]["ref"] != "dev"):
+            or live["head"]["sha"] != run["head_sha"] or live["base"]["ref"] != "sbo-sarif-live-base"):
         raise ValueError("PR updated during comparison")
     if previous:
         target = f"issues/comments/{previous[0]['id']}"
@@ -311,13 +311,13 @@ def main():
         sha = os.environ["GITHUB_SHA"]
         current = reports(os.environ["GITHUB_RUN_ID"], sha)
         base = event.get("pull_request", {}).get("base", {})
-        base_sha = base["sha"] if base.get("ref") == "dev" else None
+        base_sha = base["sha"] if base.get("ref") == "sbo-sarif-live-base" else None
         groups = {"Current": current}
         if base_sha:
             try:
                 groups = comparison(base_sha, sha, current)
             except (ValueError, KeyError, subprocess.SubprocessError, zipfile.BadZipFile):
-                pass  # Older or expired dev builds may have no usable baseline.
+                pass  # Older or expired sbo-sarif-live-base builds may have no usable baseline.
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as output:
             output.write(summary(groups, sha, base_sha))
     elif mode == "compare":

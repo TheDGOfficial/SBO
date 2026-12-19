@@ -1,159 +1,53 @@
 name: build
-on: [pull_request, push]
-
+on:
+  push:
+    branches: [sbo-sarif-live-base]
+  pull_request:
+    branches: [sbo-sarif-live-base]
 jobs:
-  targets:
-    permissions: {}
-    runs-on: ubuntu-26.04
-    outputs:
-      versions: ${{ steps.matrix.outputs.versions }}
-    steps:
-      - id: matrix
-        run: echo 'versions=["26.2-fabric","26.3-fabric"]' >> "$GITHUB_OUTPUT"
 
-  # One job per MC version, each on its own runner, so the jars are ready sooner
-  build:
-    needs: targets
-    strategy:
-      fail-fast: false
-      matrix:
-        version: ${{ fromJSON(needs.targets.outputs.versions) }}
-    permissions:
-      contents: read
-    runs-on: ubuntu-26.04
-    timeout-minutes: 30
-    steps:
-      - name: checkout repository
-        uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - name: setup jdk
-        uses: actions/setup-java@v6
-        with:
-          java-version: '27'
-          distribution: 'oracle'
-          problem-matcher: true
-      - name: setup gradle
-        uses: gradle/actions/setup-gradle@v6
-        with:
-          cache-read-only: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
-          build-scan-publish: true
-          build-scan-terms-of-use-url: 'https://gradle.com/terms-of-service'
-          build-scan-terms-of-use-agree: 'yes'
-      - name: build
-        shell: bash
-        run: |
-          # Explicit bash enables pipefail so compiler and test failures still fail the job.
-          args=()
-          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
-            args+=("-Pmod.version=${GITHUB_REF_NAME#v}")
-          fi
-          ./gradlew ":${{ matrix.version }}:build" --scan -PenableErrorprone=true -PenableTests=true "${args[@]}" 2>&1 |
-            python3 -u .github/scripts/collect-error-prone.py \
-              "versions/${{ matrix.version }}/build/reports/error-prone" "$RUNNER_TEMP/${{ matrix.version }}.sarif"
-      - name: capture Error Prone diagnostics
-        if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v7
-        with:
-          name: error-prone-${{ matrix.version }}
-          path: ${{ runner.temp }}/${{ matrix.version }}.sarif
-          retention-days: 30
-          if-no-files-found: error
-      # Only the one jar is in build/versions, so it is uploaded as-is instead of zipped.
-      # The artifact is named after the jar (SBO-<version>+<mc>-fabric.jar).
-      - name: capture build artifacts
-        uses: actions/upload-artifact@v7
-        with:
-          path: build/versions/*.jar
-          archive: false
-          if-no-files-found: error
-
-  error-prone:
-    needs: [targets, build]
-    if: ${{ !cancelled() }}
+  detekt:
+    runs-on: ubuntu-latest
     permissions:
       contents: read
       security-events: write
-    runs-on: ubuntu-26.04
-    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v8
+      - run: python3 fixture.py detekt
+      - uses: github/codeql-action/upload-sarif@v4
         with:
-          pattern: error-prone-*
-          merge-multiple: true
-          path: ${{ runner.temp }}/reports
-      - name: merge Error Prone SARIF reports
-        env:
-          EXPECTED_VERSIONS: ${{ needs.targets.outputs.versions }}
-        run: python3 .github/scripts/merge-sarif.py "$RUNNER_TEMP/reports" "$EXPECTED_VERSIONS"
-      - name: upload Error Prone SARIF
-        uses: github/codeql-action/upload-sarif@v4
+          sarif_file: detekt.sarif
+          category: sbo-live-detekt
+      - uses: actions/upload-artifact@v7
         with:
-          sarif_file: sarif-output/error-prone.sarif
-          category: error-prone
-      - name: retain merged error-prone report
-        if: success() && (github.event_name == 'pull_request' || github.ref == 'refs/heads/dev')
-        uses: actions/upload-artifact@v7
-        with:
-          name: analysis-error-prone-${{ github.sha }}
-          path: sarif-output/error-prone.sarif
-          if-no-files-found: error
+          name: analysis-detekt-${{ github.sha }}
+          path: detekt.sarif
           overwrite: true
-          retention-days: 90
 
-  # Detekt is slow (Kotlin analysis API), so it runs independently of compilation.
-  # Findings are reported but don't fail the build.
-  detekt:
+  error-prone:
+    runs-on: ubuntu-latest
     permissions:
       contents: read
       security-events: write
-    runs-on: ubuntu-26.04
-    timeout-minutes: 30
     steps:
-      - name: checkout repository
-        uses: actions/checkout@v7
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: setup jdk
-        uses: actions/setup-java@v6
+      - run: python3 fixture.py error-prone
+      - uses: github/codeql-action/upload-sarif@v4
         with:
-          java-version: '27'
-          distribution: 'oracle'
-      - name: setup gradle
-        uses: gradle/actions/setup-gradle@v6
+          sarif_file: error-prone.sarif
+          category: sbo-live-error-prone
+      - uses: actions/upload-artifact@v7
         with:
-          cache-read-only: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
-          build-scan-publish: true
-          build-scan-terms-of-use-url: 'https://gradle.com/terms-of-service'
-          build-scan-terms-of-use-agree: 'yes'
-      - name: detekt
-        run: ./gradlew detektMain detektTest --scan -PenableDetekt=true
-      - name: merge Detekt SARIF reports
-        if: always()
-        run: python3 .github/scripts/merge-sarif.py
-      # GitHub accepts PR-scoped uploads with the read-only token on fork pull_request runs.
-      - name: upload Detekt SARIF
-        if: always() && hashFiles('sarif-output/detekt.sarif') != ''
-        uses: github/codeql-action/upload-sarif@v4
-        with:
-          sarif_file: sarif-output/detekt.sarif
-          category: detekt
-      - name: retain merged detekt report
-        if: success() && (github.event_name == 'pull_request' || github.ref == 'refs/heads/dev')
-        uses: actions/upload-artifact@v7
-        with:
-          name: analysis-detekt-${{ github.sha }}
-          path: sarif-output/detekt.sarif
-          if-no-files-found: error
+          name: analysis-error-prone-${{ github.sha }}
+          path: error-prone.sarif
           overwrite: true
-          retention-days: 90
-
   analysis-summary:
     needs: [detekt, error-prone]
-    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/dev'
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/sbo-sarif-live-base'
     permissions:
       contents: read
       actions: read
@@ -168,114 +62,3 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python3 -I .github/scripts/analysis.py summary
 
-  # Pushing a version tag publishes the build. A beta tag (0.7.2-beta.1) becomes a beta version on Modrinth,
-  # a release tag (0.7.2) a featured release version on Modrinth and a GitHub release with the jars,
-  # but only when the tagged commit is on stable.
-  # Sign the version tag with git tag -s -F <changelog> <version>.
-  # RELEASE_SIGNERS contains SSH allowed_signers entries. MODRINTH_TOKEN needs Create versions.
-  release:
-    needs: build
-    # Forks have no MODRINTH_TOKEN, there the job would only fail
-    if: github.repository == 'SkyblockOverhaul/SBO' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
-    permissions:
-      contents: write
-    runs-on: ubuntu-26.04
-    timeout-minutes: 30
-    env:
-      PROJECT_ID: 9lBqVbQF
-    steps:
-      - name: checkout repository
-        uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-      - name: download build artifacts
-        uses: actions/download-artifact@v8
-        with:
-          pattern: SBO-*.jar
-          merge-multiple: true
-          path: jars
-      - name: release only from stable
-        if: ${{ !contains(github.ref_name, '-beta') }}
-        run: |
-          # A tag has no branch, so the tagged commit has to be on stable; betas can come from any branch
-          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/stable; then
-            echo "::error::$GITHUB_REF_NAME is a release tag on a commit that isn't on stable. Releases are only made from stable, use a -beta tag for other branches."
-            exit 1
-          fi
-      - name: verify release tag and extract changelog
-        shell: bash
-        env:
-          RELEASE_SIGNERS: ${{ vars.RELEASE_SIGNERS }}
-        run: |
-          : "${RELEASE_SIGNERS:?Configure the RELEASE_SIGNERS repository variable before publishing}"
-          ref="refs/tags/$GITHUB_REF_NAME"
-          git fetch --force origin "$ref:$ref"
-          tag=$(git rev-parse --verify "$ref^{tag}")
-          # A valid signature must cover this exact version and the commit we built.
-          [[ "$(git for-each-ref --format='%(tag)' "$ref")" == "$GITHUB_REF_NAME" ]]
-          [[ "$(git rev-parse "$tag^{commit}")" == "$GITHUB_SHA" ]]
-          signature=$(git for-each-ref --format='%(contents:signature)' "$ref")
-          [[ "$signature" == '-----BEGIN SSH SIGNATURE-----'* ]]
-          printf '%s\n' "$RELEASE_SIGNERS" > "$RUNNER_TEMP/release-signers"
-          git -c gpg.ssh.allowedSignersFile="$RUNNER_TEMP/release-signers" \
-              -c gpg.minTrustLevel=fully verify-tag "$tag"
-          git cat-file tag "$tag" | sed '1,/^$/d; /^-----BEGIN SSH SIGNATURE-----$/,$d' > changelog.md
-      - name: upload to modrinth
-        env:
-          MODRINTH_TOKEN: ${{ secrets.MODRINTH_TOKEN }}
-        run: |
-          version="${GITHUB_REF_NAME#v}"
-          changelog=$(cat changelog.md)
-          if [[ "$version" == *-beta* ]]; then
-            type="beta"
-            featured=false
-          else
-            type="release"
-            featured=true
-          fi
-
-          for jar in jars/*.jar; do
-            mc=$(sed -E 's/.*\+(.*)-fabric\.jar/\1/' <<< "$(basename "$jar")")
-            game_versions="[\"$mc\"]"
-
-            data=$(jq -n \
-              --arg project "$PROJECT_ID" \
-              --arg name "Skyblock Overhaul (SBO) $version" \
-              --arg number "$version-$mc" \
-              --arg changelog "$changelog" \
-              --arg type "$type" \
-              --argjson featured "$featured" \
-              --argjson game_versions "$game_versions" \
-              '{
-                project_id: $project,
-                name: $name,
-                version_number: $number,
-                changelog: $changelog,
-                version_type: $type,
-                game_versions: $game_versions,
-                loaders: ["fabric"],
-                featured: $featured,
-                dependencies: [
-                  {project_id: "P7dR8mSH", dependency_type: "required"},
-                  {project_id: "Ha28R6CL", dependency_type: "required"}
-                ],
-                file_parts: ["file"]
-              }')
-
-            echo "Uploading $(basename "$jar") as $version-$mc ($type)"
-            curl -fsS -X POST https://api.modrinth.com/v2/version \
-              -H "Authorization: $MODRINTH_TOKEN" \
-              -H "User-Agent: SkyblockOverhaul/SBO (github actions)" \
-              --form-string "data=$data" \
-              -F "file=@$jar" > /dev/null
-          done
-      - name: github release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        if: ${{ !contains(github.ref_name, '-beta') }}
-        run: |
-          gh release create "$GITHUB_REF_NAME" jars/*.jar \
-            --title "Skyblock Overhaul (SBO) ${GITHUB_REF_NAME#v}" \
-            --notes-file changelog.md \
-            --verify-tag \
-            --latest
