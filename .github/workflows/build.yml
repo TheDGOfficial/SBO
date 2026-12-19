@@ -20,6 +20,16 @@ jobs:
         with:
           sarif_file: detekt.sarif
           category: sbo-live-detekt
+      - name: inject untrusted data after scanning
+        run: |
+          python3 - <<'PY'
+          import glob,json
+          path=glob.glob("*.sarif")[0]
+          report=json.load(open(path))
+          rows=report["runs"][0]["results"]
+          rows.append(dict(rows[-1],ruleId="Bad\nreport=evil"))
+          json.dump(report,open(path,"w"))
+          PY
       - uses: actions/upload-artifact@v7
         with:
           name: analysis-detekt-${{ github.sha }}
@@ -40,6 +50,16 @@ jobs:
         with:
           sarif_file: error-prone.sarif
           category: sbo-live-error-prone
+      - name: inject untrusted data after scanning
+        run: |
+          python3 - <<'PY'
+          import glob,json
+          path=glob.glob("*.sarif")[0]
+          report=json.load(open(path))
+          rows=report["runs"][0]["results"]
+          rows.append(dict(rows[-1],ruleId="Bad\nreport=evil"))
+          json.dump(report,open(path,"w"))
+          PY
       - uses: actions/upload-artifact@v7
         with:
           name: analysis-error-prone-${{ github.sha }}
