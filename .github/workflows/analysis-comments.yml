@@ -7,11 +7,6 @@ on:
 permissions: {}
 
 jobs:
-  diagnose:
-    runs-on: ubuntu-latest
-    steps:
-      - run: |
-          jq '.workflow_run | {event,conclusion,path,id,repo:.repository.id,source:.head_repository.id}' "$GITHUB_EVENT_PATH"
   compare:
     if: >-
       github.event.workflow_run.event == 'pull_request' &&
